@@ -75,81 +75,40 @@ inline void pin_current_thread_to_cpu(int cpu_id) {
 #endif
 }
 
-// Execute a strict 1-cycle-per-add dependent integer chain to measure actual core frequency in GHz.
+// Estimate GHz from a serial register-add chain, assuming one cycle per add.
+// Repeated immediate increments can be folded, so their rate need not track
+// the core clock. Keep the addend in a distinct register for the entire chain.
 double run_dependent_add_chain_ghz(int64_t loop_iters, int pin_cpu) {
+#if defined(__x86_64__) || defined(__aarch64__)
     ScopedCpuPin pin_guard(pin_cpu);
-    volatile uint64_t sink = 0;
-    uint64_t acc = 1;
-
-    for (int64_t i = 0; i < loop_iters / 4; ++i) {
-#if defined(__x86_64__) || defined(_M_X64)
-        asm volatile(
-            "add $1, %0\n\t"
-            "add $1, %0\n\t"
-            "add $1, %0\n\t"
-            "add $1, %0\n\t"
-            "add $1, %0\n\t"
-            "add $1, %0\n\t"
-            "add $1, %0\n\t"
-            "add $1, %0\n\t"
-            : "+r"(acc));
-#elif defined(__aarch64__)
-        asm volatile(
-            "add %0, %0, #1\n\t"
-            "add %0, %0, #1\n\t"
-            "add %0, %0, #1\n\t"
-            "add %0, %0, #1\n\t"
-            "add %0, %0, #1\n\t"
-            "add %0, %0, #1\n\t"
-            "add %0, %0, #1\n\t"
-            "add %0, %0, #1\n\t"
-            : "+r"(acc));
+    constexpr int adds_per_iteration = 8;
+    const uint64_t addend = 1;
+    uint64_t acc = 0;
+    auto run_chain = [&](int64_t iterations) {
+        for (int64_t i = 0; i < iterations; ++i) {
+            asm volatile(
+                ".rept %c2\n\t"
+#if defined(__x86_64__)
+                "addq %1, %0\n\t"
 #else
-        acc += 1;
-        asm volatile("" : "+r"(acc));
+                "add %0, %0, %1\n\t"
 #endif
-    }
+                ".endr\n\t"
+                : "+&r"(acc)
+                : "r"(addend), "i"(adds_per_iteration)
+                : "cc");
+        }
+    };
 
+    run_chain(loop_iters / 4);
     const auto t0 = std::chrono::steady_clock::now();
-    for (int64_t i = 0; i < loop_iters; ++i) {
-#if defined(__x86_64__) || defined(_M_X64)
-        asm volatile(
-            "add $1, %0\n\t"
-            "add $1, %0\n\t"
-            "add $1, %0\n\t"
-            "add $1, %0\n\t"
-            "add $1, %0\n\t"
-            "add $1, %0\n\t"
-            "add $1, %0\n\t"
-            "add $1, %0\n\t"
-            : "+r"(acc));
-#elif defined(__aarch64__)
-        asm volatile(
-            "add %0, %0, #1\n\t"
-            "add %0, %0, #1\n\t"
-            "add %0, %0, #1\n\t"
-            "add %0, %0, #1\n\t"
-            "add %0, %0, #1\n\t"
-            "add %0, %0, #1\n\t"
-            "add %0, %0, #1\n\t"
-            "add %0, %0, #1\n\t"
-            : "+r"(acc));
-#else
-        acc += 1;
-        asm volatile("" : "+r"(acc));
-#endif
-    }
+    run_chain(loop_iters);
     const auto t1 = std::chrono::steady_clock::now();
-    sink = acc;
-    (void)sink;
-
     const double ns = std::chrono::duration<double, std::nano>(t1 - t0).count();
-#if defined(__x86_64__) || defined(_M_X64) || defined(__aarch64__)
-    const double total_cycles = static_cast<double>(loop_iters) * 8.0;
+    return ns > 0.0 ? static_cast<double>(loop_iters) * adds_per_iteration / ns : 0.0;
 #else
-    const double total_cycles = static_cast<double>(loop_iters);
+    return 0.0;  // No calibrated instruction chain for this architecture.
 #endif
-    return (ns > 0.0) ? (total_cycles / ns) : 0.0;
 }
 
 double measure_cpu_freq_ghz(int num_threads, int64_t loop_iters) {
@@ -452,7 +411,7 @@ double bench_measure_pointer_chase_ns(int64_t working_set_bytes, int64_t steps) 
 #ifdef TORCH_EXTENSION_NAME
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.doc() = "Native C++17/OpenMP CPU microbenchmark extension for bench";
-    m.def("measure_cpu_freq_ghz", &measure_cpu_freq_ghz, "Measure active core frequency in GHz");
+    m.def("measure_cpu_freq_ghz", &measure_cpu_freq_ghz, "Estimate core frequency from dependent register adds");
     m.def("run_stream_benchmark", &run_stream_benchmark, "Run OpenMP STREAM Copy/Scale/Add/Triad");
     m.def(
         "measure_pointer_chase_ns",

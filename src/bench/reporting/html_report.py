@@ -1086,7 +1086,7 @@ def _ceilings_table(bundle: BenchmarkRunBundle) -> str:
         rows.append(
             [
                 "CPU",
-                "Single-core / all-core clock",
+                "Estimated single-core / all-core clock",
                 _fmt(
                     cpu.max_boost_clock_mhz / 1000 if cpu.max_boost_clock_mhz else None,
                     ".2f",

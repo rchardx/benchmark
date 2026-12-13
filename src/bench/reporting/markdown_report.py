@@ -46,6 +46,8 @@ REPORT_GLOSSARY = {
         "CV is the coefficient of variation (standard deviation divided by mean time). "
         "CV includes every sample. A rare slow call can raise CV while barely changing p99. "
         "More samples extend timed duration but need not reduce CV. "
+        "L1 CPU clocks are estimates from dependent register adds assuming one cycle per add, "
+        "not hardware counter readings. "
         "Activation checkpointing trades extra computation for lower training memory use."
     ),
     "Prediction error": (

@@ -5,10 +5,10 @@ from __future__ import annotations
 import glob
 import os
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 import numpy as np
-import psutil
 import torch
 
 from bench.config.schemas import BenchmarkConfig
@@ -310,6 +310,20 @@ def _measure_dataloader_pinned_h2d_gbps() -> float | None:
         return None
 
 
+def _estimate_core_clocks(
+    measure: Callable[[int, int], float] | None, cores: int, iterations: int
+) -> tuple[float | None, float | None]:
+    """Estimate two load regimes; a single OS clock snapshot cannot substitute for either."""
+    if measure is None:
+        return None, None
+
+    def estimate(threads: int) -> float | None:
+        ghz = measure(threads, iterations)
+        return round(ghz, 3) if ghz > 0 else None
+
+    return estimate(1), estimate(cores)
+
+
 def run_cpu_microbench(cfg: BenchmarkConfig, l0: L0ProbeResult) -> CpuMicroResult:
     """Execute the L1 CPU empirical hardware ceiling microbenchmark suite."""
     phys_cores = max(1, l0.cpu.physical_cores)
@@ -317,21 +331,13 @@ def run_cpu_microbench(cfg: BenchmarkConfig, l0: L0ProbeResult) -> CpuMicroResul
     is_quick = cfg.suite in ("quick", "quick-health") or cfg.workload.stats.min_measure_ms <= 150.0
 
     cpu_ext = load_cpu_probe_extension()
-    native_used = cpu_ext is not None
 
-    # 1. Core boost & all-core sustained clock (GHz)
-    single_ghz: float | None = None
-    all_core_ghz: float | None = None
-    if cpu_ext is not None:
-        loop_iters = 15_000_000 if is_quick else 30_000_000
-        single_ghz = round(float(cpu_ext.measure_cpu_freq_ghz(1, loop_iters)), 3)
-        all_core_ghz = round(float(cpu_ext.measure_cpu_freq_ghz(phys_cores, loop_iters)), 3)
-    else:
-        freq = psutil.cpu_freq()
-        if freq is not None and freq.current > 0:
-            cur = round(freq.current / 1000.0, 3)
-            single_ghz = cur
-            all_core_ghz = cur
+    # 1. Effective clock estimates under single-thread and multi-thread load.
+    single_ghz, all_core_ghz = _estimate_core_clocks(
+        cpu_ext.measure_cpu_freq_ghz if cpu_ext is not None else None,
+        phys_cores,
+        15_000_000 if is_quick else 30_000_000,
+    )
 
     # 2. Full-socket & per-NUMA STREAM memory bandwidth (array size > 2x L3 cache)
     l3_bytes = l0.cpu.l3_cache_bytes or (32 * 1024 * 1024)
@@ -403,5 +409,5 @@ def run_cpu_microbench(cfg: BenchmarkConfig, l0: L0ProbeResult) -> CpuMicroResul
         graph_launch_latency_us=graph_us,
         bpe_tokenizer_mtok_per_s=bpe_mtok,
         dataloader_h2d_gbps=dl_h2d_gbps,
-        native_c_extension_used=native_used,
+        native_c_extension_used=cpu_ext is not None,
     )
