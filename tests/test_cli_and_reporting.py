@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import sys
 from pathlib import Path
 
 import pyarrow.parquet as pq
@@ -1003,10 +1004,15 @@ def test_typer_cli_commands_and_exit_codes(tmp_path: Path, monkeypatch: pytest.M
     assert res_ver.exit_code == 0
     assert "bench 0.1.0" in res_ver.stdout
 
-    res_doc = runner.invoke(cli_main.app, ["doctor", "--json"])
+    # Exercise the CPU-only package layout even on a CUDA development machine.
+    with monkeypatch.context() as cpu:
+        cpu.setitem(sys.modules, "cuda", None)
+        cpu.delitem(sys.modules, "cuda.core", raising=False)
+        res_doc = runner.invoke(cli_main.app, ["doctor", "--json"])
     assert res_doc.exit_code == 0
     doc_json = json.loads(res_doc.stdout)
     assert doc_json["ready"] is True
+    assert doc_json["optional_packages"]["cuda.core"] is False
 
     # 2. Healthy run -> exit code 0
     monkeypatch.setattr(

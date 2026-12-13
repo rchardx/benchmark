@@ -77,11 +77,16 @@ def detect_optional_python_plugins() -> dict[str, str | None]:
     }
 
 
-def _detect_plugin_version(module_name: str, dist_name: str) -> str | None:
+def module_available(module_name: str) -> bool:
+    """A dotted spec such as cuda.core raises ImportError if its parent is absent."""
     try:
-        if importlib.util.find_spec(module_name) is None:
-            return None
+        return importlib.util.find_spec(module_name) is not None
     except (ImportError, ValueError):
+        return False
+
+
+def _detect_plugin_version(module_name: str, dist_name: str) -> str | None:
+    if not module_available(module_name):
         return None
     try:
         return importlib.metadata.version(dist_name)

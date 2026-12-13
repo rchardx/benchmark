@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import importlib.util
 import json
 import shutil
 import sys
@@ -34,6 +33,7 @@ from bench.reporting import (
     render_probe_summary,
     render_run_dashboard,
 )
+from bench.runners.plugins import module_available
 
 app = typer.Typer(
     name="bench",
@@ -162,7 +162,7 @@ def doctor_cmd(
     model_spec = load_model_spec("qwen3_1_7b")
 
     torch_info: dict[str, Any] = {"installed": False, "cuda_available": False, "device_count": 0}
-    if importlib.util.find_spec("torch") is not None:
+    if module_available("torch"):
         import torch
 
         torch_info = {
@@ -174,7 +174,7 @@ def doctor_cmd(
         }
 
     optional_pkgs = {
-        pkg: importlib.util.find_spec(pkg) is not None
+        pkg: module_available(pkg)
         for pkg in ("triton", "liger_kernel", "torchao", "cuda.core", "pynvml", "amdsmi")
     }
     external_bins = {
