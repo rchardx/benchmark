@@ -1,4 +1,4 @@
-# bench — Closed-Loop LLM Infrastructure Benchmark (L0 → L4)
+# bench — Hardware Benchmarking for LLM Training and Inference
 
 [![CI](https://img.shields.io/github/actions/workflow/status/rchardx/benchmark/ci.yml?branch=main&style=flat-square&label=CI&logo=githubactions&logoColor=white)](https://github.com/rchardx/benchmark/actions/workflows/ci.yml?query=branch%3Amain)
 [![Python](https://img.shields.io/badge/python-%3E%3D3.12-3776ab?style=flat-square&logo=python&logoColor=white)](#quickstart)
