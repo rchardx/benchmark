@@ -1,0 +1,30 @@
+# Virtual environments & caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Build & packaging artifacts
+build/
+dist/
+*.egg-info/
+*.so
+*.pyd
+.ninja_deps
+.ninja_log
+
+# Benchmark run outputs & temporary scratch directories
+runs/
+reports/
+.bench_scratch_*
+**/.bench_scratch_*
+
+# OS / Editor files
+.DS_Store
+*.swp
+.idea/
+.vscode/

@@ -1,0 +1,165 @@
+# bench — Closed-Loop LLM Infrastructure Benchmark (L0 → L4)
+
+[![CI](https://img.shields.io/github/actions/workflow/status/rchardx/benchmark/ci.yml?branch=main&style=flat-square&label=CI&logo=githubactions&logoColor=white)](https://github.com/rchardx/benchmark/actions/workflows/ci.yml?query=branch%3Amain)
+[![Python](https://img.shields.io/badge/python-%3E%3D3.12-3776ab?style=flat-square&logo=python&logoColor=white)](#quickstart)
+[![License](https://img.shields.io/github/license/rchardx/benchmark?style=flat-square&label=License&color=0969da)](LICENSE)
+
+`bench` is a **hardware-agnostic, 100% offline/air-gapped** benchmarking framework that evaluates target servers and clusters for **LLM training and inference** across **CPU, GPU (NVIDIA CUDA and AMD ROCm), Inter-GPU Interconnect (`NVLink` / `xGMI` / `PCIe`), RDMA/Ethernet Collectives, and Filesystems (`Cold O_DIRECT` vs. `Warm Page-Cache`)**.
+
+Instead of relying on vendor whitepaper FLOPS or black-box end-to-end scripts, `bench` establishes a **5-Level Closed-Loop Evidence Chain**:
+
+1. **`L0` — Dynamic Hardware and Environment Fingerprint**: Discovers CPU/NUMA/NPS, active GPU SM/CU count, L2/LLC cache size, negotiated vs. capable PCIe width/gen, NVLink/xGMI topology, writable mounts, RDMA NICs, governor/THP/ACS state, and software versions with **zero hardcoded hardware YAML profiles**.
+2. **`L1` — Empirical Hardware Ceilings (`microbench/`)**: Reports best observed `MAMF` (matrix multiplication throughput across `BF16`/`FP8`/`FP4`), CPU STREAM and GPU BabelStream Triad bandwidth, pointer-chasing cache/memory latency ladders, `N × N` Inter-GPU P2P and `4 KiB → 4 GiB` Collectives (`25 MiB` DDP bucket, `100 MiB` 1-layer FSDP2, `3.44 GB` full `Qwen3-1.7B` gradient), **Cold `O_DIRECT` vs. Warm Page-Cache Filesystem speed** (using auto-cleaned temporary scratch), and sustained thermal/clock-droop stability.
+3. **`L2` — Isolated `Qwen3-1.7B` Operator Suite (`opbench/`)**: Measures cold-cache GEMMs, causal GQA SDPA/FlashAttention, fused `RMSNorm`/`QK-Norm`/`RoPE`/`SwiGLU`/`FusedLinearCrossEntropy` (`Liger-Kernel`), and concurrent **`GEMM × Inter-GPU Collective` overlap** (overlap efficiency and SM/CU contention).
+4. **`L3` — White-Box Analytical Roofline and Predictor (`roofline/`)**: Computes Empirical Roofline ridge points (`AI* = P_MAMF / BW_HBM_emp`) and predicts end-to-end training step time, prefill `TTFT`, and decode `TPOT` bottom-up from `L1` and `L2`.
+5. **`L4` — Canonical `Qwen3-1.7B` End-to-End Training and Inference (`llmbench/`)**: Runs **100% offline deterministic synthetic weights and Zipfian tokens** (`HF_HUB_OFFLINE=1`, zero network downloads or checkpoint files required), contrasting **`1-GPU` vs. `DP=N` (`DP8` `DDP` and `FSDP2`, `grad_accum=1` vs. `4`)** weak-scaling efficiency, `Empirical-MFU`, and graph-captured decode `TPOT`/`Empirical-BWU`. The training breakdown reconciles model estimates with measurements, not six independently measured causes.
+
+## Interpreting GPU measurements
+
+- STREAM Triad computes `a[i] = b[i] + 3 × c[i]`. The two reads and one
+  write count as 24 bytes per CPU FP64 element or 12 per GPU FP32 element.
+  GB/s measures logical traffic divided by time, not physical DRAM counters.
+  The CPU reports the fastest post-warmup pass; the GPU uses median time.
+- L1 fixes N = K = 8,192 for every GPU and precision. Only M (token rows)
+  grows: 2,048 → 4,096 → 8,192 → 12,288 → 16,384. The first measurement,
+  Triad bandwidth and launch latency give an initial target M, updated with
+  the best observed rate. A plateau requires reaching that target and three
+  consecutive points within 3% of the best, with adequate duration and low
+  variation. Memory and time limits stop the sweep without changing N or K.
+  L2 uses the actual Qwen3-1.7B operator dimensions instead.
+  See `l1.gpu.mamf_sweeps` in `results.json`. A larger logical footprint alone
+  does not prove TLB misses, cache eviction or clock throttling.
+- Standard and burn-in retain the preset points and use L1 to guide up to three
+  extra single-GPU batches per precision and phase. Training holds gradient
+  accumulation at one. Context, precision and execution path must match for
+  a plateau. Growth stops on memory, time, trial or shape limits, execution-path
+  changes or a throughput drop. DP uses only fixed, comparable baseline steps.
+  Toggle via `-o stages.l4_llm.adaptive_batch=true` (off by default for quick).
+- Hot GPU samples can contain multiple kernel calls. Latencies are per call;
+  timed work in milliseconds is `mean_ms × iters × repeats_per_sample`. L2 operators
+  can challenge, but never silently replace, the L1 reference. CV is the
+  sample standard deviation divided by the mean. Check the sample count,
+  duration and CV together: exhausting a trial limit is not convergence.
+  Cold-cache samples use one operation per eviction, even for short kernels.
+- B is the micro-batch per device, S the sequence length, and GA the number
+  of micro-steps per optimizer update. For example, B=2, S=2048 and GA=2
+  process 8,192 tokens per GPU per update. If no training preset fits, only
+  a B=1, S=256, GA=1 smoke test is considered, subject to a physical memory
+  check. A smoke test is not evidence of peak training throughput.
+- Low-precision inference packs decoder projections, not embeddings, the
+  output head or the KV cache. NVFP4 uses signed E2M1 pairs and one E4M3
+  scale per 16 values, without tensor-wide calibration. L4 includes activation
+  packing; L1 and L2 GEMM time prepacked inputs. Synthetic throughput does
+  not establish numerical quality on a trained model.
+- L3 uses the larger of compute and memory times for each roofline floor.
+  Operator scaling, launch costs and overlap are estimates. The signed
+  residual is measured time minus prediction. The reports compare fixed
+  inference regimes only when context, batch, precision, generation length,
+  output settings and graph execution match. Attention and the output head
+  use the base precision. L2 measures unfused projection shapes for fixed
+  GPU inference points, including FP8 row padding. When any shape is missing,
+  L3 uses an optimistic model that cannot resolve device-side launch gaps
+  or poor tile utilization. Shape coverage does not imply timing convergence.
+  The largest absolute error above 15% among matched, statistically converged
+  L4 points triggers a warning per inference phase. Check variability, execution
+  path and memory pressure before assigning a cause. Training energy is
+  unavailable without power measured during that workload.
+- Empirical efficiency requires a matching measurement. Missing baselines are
+  unavailable, not a fraction of vendor peak. Training compares the same dtype,
+  micro-batch, sequence length and accumulation count. Inference runs one replica:
+  node throughput is not scaled by the number of idle GPUs. TTFT includes cache
+  construction and greedy token selection, not tokenization or serving overhead.
+
+## AI Agent Autonomous Benchmark Guide
+
+> **User Prompt**: Tell your coding agent (Claude Code, Antigravity, Codex, Cursor):
+> *"Read `README.md` in `/path/to/benchmark` and autonomously benchmark this machine, then present the results."*
+
+### Agent Execution Protocol
+
+Follow these 4 phases sequentially without asking for human confirmation:
+
+1. **Detect Hardware and Bootstrap Environment (Never Clobber Container PyTorch)**:
+   - If running inside a GPU container where `python3 -c "import torch"` already succeeds:
+
+     ```bash
+     uv venv --system-site-packages .venv && source .venv/bin/activate
+     # NVIDIA GPU container (nvidia-smi present):
+     uv pip install --no-build-isolation -e . nvidia-ml-py cuda-python cuda-core liger-kernel ninja setuptools
+     # AMD ROCm container (amd-smi or /dev/kfd present):
+     uv pip install --no-build-isolation -e . amdsmi ninja setuptools && uv pip install --no-deps "liger-kernel>=0.5.9"
+     ```
+
+   - Else on bare-metal, VM, or WSL2 (install `uv` if missing, pin Python 3.12):
+
+     ```bash
+     uv python pin 3.12
+     # NVIDIA GPU detected (nvidia-smi):
+     uv sync --extra cuda
+     # AMD ROCm GPU detected (amd-smi or /dev/kfd):
+     uv sync --extra rocm && uv pip install --no-deps "liger-kernel>=0.5.9"
+     # CPU-only host:
+     uv sync --extra cpu
+     ```
+
+2. **Non-Destructive Preflight and Mountpoint Discovery**:
+
+   ```bash
+   uv run bench probe --fs-mounts auto --json
+   ```
+
+   Inspect discovered CPUs, GPUs, NICs, writable filesystem mountpoints (local NVMe, `/tmp`, NFS/Lustre/WEKA/GPFS), and preflight warnings (for example `powersave` governor, degraded PCIe link width, or small `tmpfs`).
+
+3. **Execute Autonomous Benchmark Suite**:
+   - Run the standard single-node acceptance suite (~10–15 min, auto-scales to `<=80%` free VRAM and `<=15%` free disk, 100% offline synthetic `Qwen3-1.7B` weights, auto-cleans all scratch files):
+
+     ```bash
+     uv run bench run --suite standard --fs-mounts auto --yes --json
+     ```
+
+   - Use `--suite quick` (~60–90 s) for a rapid end-to-end check, `--suite micro-only` for `L0 + L1` hardware ceilings only, or `--suite burn-in` (~45–60 min) when a 30-min sustained thermal burn-in is requested.
+   - **Exit Codes**: `0` = Healthy; `2` = Completed with hardware/filesystem/env warnings (results are valid and saved—inspect `anomalies[]`); `3` = Preflight/dependency block; `4` = Runtime failure (scratch still cleaned).
+
+4. **Verify Zero Leftover State and Summarize**:
+   - Read `runs/latest/agent_digest.json` (confirm `"scratch_cleaned": true` and `"residual_scratch_bytes": 0`) and `runs/latest/summary.md`.
+   - Report to the user:
+     1. Hardware and environment fingerprint (CPU, GPUs, interconnect, mounts, driver/PyTorch stack),
+     2. Subsystem ceilings (CPU STREAM/AVX, GPU MAMF and memory BW, Inter-GPU `N × N` P2P and Collectives, Filesystem **Cold `O_DIRECT` vs. Warm Page-Cache** speed and metadata `files/s`),
+     3. `Qwen3-1.7B` training (`1-GPU` vs. `DP=N` weak-scaling, `Tok/s/GPU`, `Empirical-MFU`) and inference (`TTFT`, `TPOT`, `Empirical-BWU`),
+     4. `L0 → L4` step-time breakdown and actionable anomalies,
+     5. Paths to `runs/latest/summary.md` and offline interactive `runs/latest/report.html`.
+
+## Quickstart
+
+```bash
+# 1. Inspect hardware, topology, mounts, and confounding OS/BIOS/NCCL settings
+uv run bench probe --fs-mounts auto
+
+# 2. Fast ~60-90s end-to-end L0->L4 verification (safe on 8-16 GB workstations and 288 GB servers)
+uv run bench run --suite quick --yes
+
+# 3. Standard node acceptance with custom mountpoints and dot-notation overrides
+uv run bench run --suite standard --fs-mounts /,/tmp \
+  -o workload.dtypes=[bf16,fp8_e4m3] \
+  -o workload.stats.target_cv_pct=0.5
+
+# 4. Compare two runs or overlay an optional reference card from configs/reference_catalog/
+uv run bench compare runs/<run_a>/ runs/<run_b>/ --fail-on-env-drift
+uv run bench compare runs/latest/ --ref nvidia_b300_sxm
+
+# 5. Regenerate Markdown and offline interactive HTML reports from an existing run directory
+uv run bench report runs/latest/
+```
+
+## Output Artifact Bundle
+
+| Artifact | Purpose |
+| --- | --- |
+| `summary.md` | Complete human- and Git-friendly Markdown report across `L0 → L4` |
+| `report.html` | Single-file **100% offline interactive Plotly** dashboard (Empirical Roofline, 6-Bucket Waterfall, `N × N` P2P Heatmap, Cold-vs-Warm FS, `DP=N` Scaling, Decode Pareto) |
+| `agent_digest.json` | Compact (`<4 KB`) executive KPI digest, anomaly list, and cleanup verification for AI agents and CI |
+| `results.json` | Full typed `BenchmarkRunBundle` JSON payload (`p50`/`p95`/`p99` distributions) |
+| `manifest.json` | Frozen resolved config (`config_sha256`) and full BIOS/OS/driver/PCIe/env fingerprint |
+| `metrics.parquet` | Columnar operator, collective, and LLM timing records (`pyarrow`) |
+| `telemetry.parquet` | Background clock, power, utilization, and temperature time-series (`pyarrow`) |
+| `events.jsonl` | Structured stage execution timeline and cleanup audit log |

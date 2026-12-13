@@ -1,0 +1,35 @@
+version: 2
+updates:
+  - package-ecosystem: uv
+    directory: /
+    schedule:
+      interval: monthly
+    open-pull-requests-limit: 5
+    ignore:
+      # Compute backend stacks require coordinated multi-index CUDA/ROCm lock checks.
+      # Semver exclusions do not suppress security advisories.
+      - dependency-name: torch
+        update-types:
+          - version-update:semver-major
+          - version-update:semver-minor
+          - version-update:semver-patch
+      - dependency-name: torchao
+        update-types:
+          - version-update:semver-major
+          - version-update:semver-minor
+          - version-update:semver-patch
+      - dependency-name: pytorch-triton-rocm
+        update-types:
+          - version-update:semver-major
+          - version-update:semver-minor
+          - version-update:semver-patch
+    groups:
+      development:
+        patterns:
+          - pytest*
+          - ruff
+          - mypy
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly

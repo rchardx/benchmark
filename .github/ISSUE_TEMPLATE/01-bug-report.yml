@@ -1,0 +1,93 @@
+name: Bug report
+description: Report reproducible incorrect behavior in a benchmark stage, probe, or CLI workflow.
+labels:
+  - bug
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Write in English and use a concise title describing the observed problem.
+        Never include API keys, tokens, private URLs, or sensitive logs.
+  - type: dropdown
+    id: module
+    attributes:
+      label: Affected module
+      description: Select the benchmark stage or repository area where the bug occurs.
+      options:
+        - probe (L0 discovery / fingerprint / telemetry)
+        - microbench (L1 CPU / GPU / Interconnect / Collectives / Storage / Stability)
+        - opbench (L2 isolated LLM operators / comm overlap)
+        - roofline (L3 analytical roofline / waterfall predictor)
+        - llmbench (L4 synthetic Qwen3-1.7B train / infer)
+        - reporting / compare (Terminal / Markdown / HTML / Parquet)
+        - cli / config
+        - Repository / CI / Docker
+    validations:
+      required: true
+  - type: dropdown
+    id: backend
+    attributes:
+      label: Compute backend
+      description: Which hardware and PyTorch backend reproduced the bug?
+      options:
+        - NVIDIA CUDA (uv sync --extra cuda)
+        - AMD ROCm (uv sync --extra rocm)
+        - CPU-only (uv sync --extra cpu)
+        - Container (--system-site-packages)
+        - Other / not applicable
+    validations:
+      required: true
+  - type: dropdown
+    id: execution-mode
+    attributes:
+      label: Execution mode
+      description: How was bench invoked?
+      options:
+        - Interactive CLI
+        - Autonomous Agent (--yes --json)
+        - Multi-GPU single-node (DP=N)
+        - Multi-node distributed (torchrun / srun / mpirun)
+        - Not applicable
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem and expected behavior
+      description: Describe what happened and what you expected to happen.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Minimal reproduction
+      description: Include the smallest command, override flags, or config that reproduces the bug.
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: Include OS/kernel, CPU, GPU model/driver, Python/PyTorch versions, and commit SHA.
+      placeholder: |
+        - OS / Kernel: Ubuntu 24.04 / Linux 6.8
+        - CPU / GPU: 2x EPYC 9575F / 8x B300 or MI355X
+        - PyTorch / Backend: 2.9.1+cu128
+        - Revision: main (<sha>)
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs and error output
+      description: Optional redacted error output, stack traces, or agent_digest.json excerpt.
+      render: text
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: Before submitting
+      options:
+        - label: I searched existing issues and verified this is not a duplicate.
+          required: true
+        - label: I removed credentials, tokens, private URLs, and sensitive local paths.
+          required: true

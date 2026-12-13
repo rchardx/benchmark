@@ -1,0 +1,30 @@
+ref_id: nvidia_h200_sxm
+display_name: "NVIDIA HGX H200 SXM (Hopper)"
+device_kind: gpu
+vendor: nvidia
+arch: sm_90a
+sm_or_cu_count: 132
+physical_sm_or_cu_count: 132
+llc_cache_mb: 50.0
+memory_capacity_gb: 141.0
+memory_bw_gbps: 4800.0
+scale_up_interconnect_type: nvlink_4
+scale_up_unidir_bw_gbps: 450.0
+scale_up_bidir_bw_gbps: 900.0
+pcie_max_gen: 5
+pcie_max_width: 16
+tdp_watts: 700.0
+dense_tflops:
+  fp64: 34.0
+  fp64_matrix: 67.0
+  fp32: 67.0
+  tf32: 494.5
+  bf16: 989.5
+  fp16: 989.5
+  fp8_e4m3: 1979.0
+sparse_2_4_tflops:
+  tf32: 989.5
+  bf16: 1979.0
+  fp16: 1979.0
+  fp8_e4m3: 3958.0
+notes: "Per-GPU dense specs for HGX H200 SXM 141GB HBM3e (700W). Optional comparison card only."

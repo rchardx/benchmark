@@ -1,0 +1,44 @@
+# Reproducible NVIDIA CUDA (Hopper / Blackwell / B300 sm_103a) Benchmark Container
+# Preserves NGC vendor-tuned PyTorch, Triton, cuBLASLt, and NCCL via --system-site-packages.
+FROM nvcr.io/nvidia/pytorch:25.03-py3
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    HF_HUB_OFFLINE=1 \
+    TRANSFORMERS_OFFLINE=1 \
+    HF_HUB_DISABLE_TELEMETRY=1 \
+    PYTHONUNBUFFERED=1
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    fio \
+    g++ \
+    ibverbs-utils \
+    numactl \
+    pciutils \
+    perftest \
+    rdma-core \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=ghcr.io/astral-sh/uv:0.12.10 /uv /usr/local/bin/uv
+
+WORKDIR /workspace/benchmark
+COPY pyproject.toml README.md .python-version ./
+COPY configs ./configs
+COPY csrc ./csrc
+COPY src ./src
+
+# Inherit container's NGC PyTorch/Triton untouched while installing bench & NVRTC/Liger helpers
+RUN uv venv --system-site-packages /opt/bench-venv
+ENV PATH="/opt/bench-venv/bin:${PATH}"
+
+RUN uv pip install --no-build-isolation -e "." \
+    "nvidia-ml-py>=12.560" \
+    "cuda-python>=12.8" \
+    "cuda-core>=0.2" \
+    "liger-kernel>=0.5.9" \
+    "ninja>=1.11" \
+    "setuptools>=75.0"
+
+RUN bench doctor --json
+
+ENTRYPOINT ["bench"]
+CMD ["run", "--suite", "standard", "--fs-mounts", "auto", "--yes"]

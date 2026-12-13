@@ -1,0 +1,7 @@
+#!/bin/sh
+set -eu
+cd "$(git rev-parse --show-toplevel)"
+uv run --no-sync ruff check .
+uv run --no-sync ruff format --check .
+uv run --no-sync mypy src tests scripts
+uv run --no-sync pytest tests/test_check_commit_msg.py tests/test_config_and_core.py

@@ -1,0 +1,242 @@
+"""Unit and live hardware tests for `bench.probe`, `bench.runners`, and `bench.microbench.storage`."""
+
+from __future__ import annotations
+
+import json
+import os
+import time
+from pathlib import Path
+
+import torch
+
+from bench.config import FilesystemBenchConfig, load_benchmark_config
+from bench.core import FilesystemMountResult, MountSpec, ScratchManager
+from bench.microbench.storage import run_filesystem_benchmarks
+from bench.microbench.storage.filesystem import _evaluate_storage_anomalies
+from bench.probe import (
+    TelemetrySampler,
+    derive_cpu_theoretical_specs,
+    derive_gpu_theoretical_specs,
+    discover_mounts,
+    run_l0_probe,
+)
+from bench.runners import (
+    discover_external_tools,
+    parse_fio_json,
+    parse_nccl_tests_stdout,
+    parse_perftest_stdout,
+)
+
+
+def test_live_l0_probe_and_telemetry_on_host() -> None:
+    cfg = load_benchmark_config(suite="quick")
+    l0, anomalies = run_l0_probe(cfg)
+
+    assert os.environ.get("HF_HUB_OFFLINE") == "1"
+    assert l0.cpu.physical_cores >= 1
+    assert l0.cpu.logical_cpus >= l0.cpu.physical_cores
+    assert l0.cpu.total_ram_bytes > 0
+    assert l0.cpu.l3_cache_bytes is not None and l0.cpu.l3_cache_bytes >= 1024 * 1024
+    assert l0.cpu.derived_dense_tflops_spec.get("fp32", 0.0) > 0.0
+    assert l0.fingerprint.python_version.startswith("3.12")
+    assert isinstance(anomalies, list)
+    assert len(l0.mounts) >= 1
+
+    if torch.cuda.is_available():
+        assert l0.backend in ("cuda", "rocm")
+        assert len(l0.gpus) >= 1
+        g0 = l0.gpus[0]
+        assert g0.reported_sm_cu_count > 0
+        assert g0.vram_total_bytes > 0
+        assert g0.l2_or_llc_bytes > 0
+        assert g0.derived_mem_bw_spec_gbps is not None and g0.derived_mem_bw_spec_gbps > 100.0
+        assert g0.derived_dense_tflops_spec.get("bf16", 0.0) > 10.0
+
+    with TelemetrySampler(sampling_hz=25, backend=l0.backend) as sampler:
+        sampler.set_stage("l1_gpu")
+        time.sleep(0.16)
+    samples = sampler.samples
+    assert len(samples) >= 2
+    assert any(s.stage == "l1_gpu" for s in samples)
+    if torch.cuda.is_available():
+        assert any(s.device_index == 0 for s in samples)
+
+
+def test_mock_8gpu_and_cpu_only_topologies_and_isa_derivation() -> None:
+    cfg = load_benchmark_config(suite="standard")
+
+    l0_8gpu, _ = run_l0_probe(cfg, mock_gpus=8)
+    assert l0_8gpu.backend == "cuda"
+    assert len(l0_8gpu.gpus) == 8
+    assert l0_8gpu.gpus[0].arch_code == "sm_103"
+    assert l0_8gpu.gpus[0].derived_mem_bw_spec_gbps == 8000.0
+    assert l0_8gpu.gpus[0].derived_dense_tflops_spec["bf16"] == 2250.0
+    assert l0_8gpu.gpus[0].derived_dense_tflops_spec["nvfp4"] == 13500.0
+    assert not any("Single GPU detected" in n for n in l0_8gpu.autoscale_notes)
+
+    l0_cpu, _ = run_l0_probe(cfg, mock_gpus=0)
+    assert l0_cpu.backend == "cpu"
+    assert l0_cpu.gpus == []
+    assert any("No GPU detected" in n for n in l0_cpu.autoscale_notes)
+
+    mi_bw, mi_tf = derive_gpu_theoretical_specs(
+        vendor="amd",
+        name="AMD Instinct MI355X",
+        arch_code="gfx950",
+        sm_or_cu_count=256,
+        max_sm_clock_mhz=2400,
+        mem_bus_width_bits=8192,
+        max_mem_clock_mhz=None,
+    )
+    assert mi_bw == 8000.0
+    assert mi_tf["fp64"] == 78.6
+    assert mi_tf["bf16"] == 2516.6
+    assert mi_tf["mxfp4"] == 10066.3
+
+    epyc_bw, epyc_tf = derive_cpu_theoretical_specs(
+        vendor="AuthenticAMD",
+        brand="AMD EPYC 9575F 64-Core Processor",
+        arch="x86_64",
+        sockets=2,
+        physical_cores=64,
+        max_boost_clock_mhz=4500.0,
+        base_clock_mhz=3300.0,
+        isa_flags=["avx2", "fma", "avx512f", "avx512_bf16", "avx512_vp2intersect"],
+    )
+    assert epyc_bw == 1228.8
+    assert epyc_tf["fp64"] == 9.22
+    assert epyc_tf["fp32"] == 18.43
+    assert epyc_tf["bf16"] == 36.86
+
+
+def test_external_runner_output_parsers() -> None:
+    tools = discover_external_tools()
+    assert "fio" in tools and "all_reduce_perf" in tools
+
+    sample_fio = "fio: note: some warning line before json\n" + json.dumps(
+        {
+            "jobs": [
+                {
+                    "jobname": "seq_read_cold",
+                    "read": {
+                        "bw_bytes": 6_450_000_000,
+                        "iops": 1538.2,
+                        "clat_ns": {"percentile": {"50.000000": 612_000, "99.000000": 1_420_000}},
+                    },
+                    "write": {"bw_bytes": 0, "iops": 0},
+                }
+            ]
+        }
+    )
+    fio_parsed = parse_fio_json(sample_fio)
+    assert fio_parsed["seq_read_cold"]["read_bw_gbps"] == 6.45
+    assert fio_parsed["seq_read_cold"]["read_p50_us"] == 612.0
+    assert fio_parsed["seq_read_cold"]["read_p99_us"] == 1420.0
+
+    sample_nccl = """
+#                                                              out-of-place                       in-place
+#       size         count      type   redop    root     time   algbw   busbw #wrong     time   algbw   busbw #wrong
+    26214400      13107200     bf16     sum      -1    71.20  368.18  644.31      0    71.10  368.70  645.22      0
+  3441150000    1720575000     bf16     sum      -1  7610.00  452.19  791.33      0  7605.00  452.48  791.85      0
+"""
+    nccl_rows = parse_nccl_tests_stdout(sample_nccl, collective="AllReduce", ranks=8)
+    assert len(nccl_rows) == 2
+    assert nccl_rows[0].size_bytes == 26_214_400
+    assert nccl_rows[0].busbw_gbps == 645.22
+    assert nccl_rows[0].label is not None and "DDP" in nccl_rows[0].label
+    assert nccl_rows[1].label is not None and "Qwen3-1.7B" in nccl_rows[1].label
+
+    sample_ib_bw = """
+---------------------------------------------------------------------------------------
+ #bytes     #iterations    BW peak[Gb/sec]    BW average[Gb/sec]   MsgRate[Mpps]
+ 4194304    200            764.20             758.40               0.022602
+---------------------------------------------------------------------------------------
+"""
+    assert parse_perftest_stdout(sample_ib_bw)["bw_gbps"] == 94.8
+
+    sample_ib_lat = """
+ #bytes #iterations    t_min[usec]    t_max[usec]  t_typical[usec]    t_avg[usec]    t_stdev[usec]   99% percentile[usec]
+ 2       500            1.72           8.40         1.85               1.91           0.22            2.44
+"""
+    lat_parsed = parse_perftest_stdout(sample_ib_lat)
+    assert lat_parsed["lat_p50_us"] == 1.85
+    assert lat_parsed["lat_p99_us"] == 2.44
+
+
+def test_live_cold_vs_warm_filesystem_benchmark_and_zero_residual_cleanup(tmp_path: Path) -> None:
+    mounts = discover_mounts([str(tmp_path)])
+    assert len(mounts) == 1
+
+    fs_cfg = FilesystemBenchConfig(
+        enabled=True,
+        mounts=(str(tmp_path),),
+        seq_file_size_mb=16,
+        seq_block_size_kb=4096,
+        rand_file_size_mb=16,
+        rand_block_sizes_kb=(4, 64),
+        metadata_file_count=40,
+        prefer_fio=False,
+        test_gds=False,
+    )
+
+    with ScratchManager("pytest_storage_suite") as scratch:
+        results, anomalies = run_filesystem_benchmarks(fs_cfg, mounts, scratch)
+        clean_inside, residual_inside = scratch.verify_clean()
+        assert clean_inside is True
+        assert residual_inside == 0
+
+    assert len(results) == 1
+    res = results[0]
+    assert res.engine in ("native_odirect", "native_buffered", "native_ramfs")
+    assert res.seq_read_4m_warm_gbps > 0.0
+    assert res.seq_write_4m_buffered_fsync_gbps > 0.0
+    assert res.meta_create_files_per_s > 0.0
+    assert res.meta_stat_files_per_s > 0.0
+    assert res.meta_read_files_per_s > 0.0
+    assert res.meta_unlink_files_per_s > 0.0
+    if not res.is_ram_backed:
+        assert res.seq_read_4m_cold_gbps is not None and res.seq_read_4m_cold_gbps > 0.0
+        assert res.warm_over_cold_read_ratio is not None and res.warm_over_cold_read_ratio > 0.0
+        assert res.rand_read_4k_cold_iops is not None and res.rand_read_4k_cold_iops > 0.0
+        assert res.rand_read_4k_cold_p50_us is not None and res.rand_read_4k_cold_p50_us > 0.0
+        assert (
+            res.rand_read_4k_cold_p99_us is not None
+            and res.rand_read_4k_cold_p99_us >= res.rand_read_4k_cold_p50_us
+        )
+    assert isinstance(anomalies, list)
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_storage_anomaly_rules() -> None:
+    fake = FilesystemMountResult(
+        mountpoint="/mnt/slow-nfs",
+        fstype="nfs4",
+        engine="native_odirect",
+        is_ram_backed=False,
+        scratch_bytes_tested=33554432,
+        seq_read_4m_cold_gbps=0.30,
+        seq_read_4m_warm_gbps=9.60,
+        warm_over_cold_read_ratio=32.0,
+        seq_write_4m_buffered_no_fsync_gbps=4.0,
+        seq_write_4m_buffered_fsync_gbps=0.25,
+        seq_write_4m_odirect_gbps=0.28,
+        writeback_cliff_detected=True,
+        meta_create_files_per_s=420.0,
+        meta_stat_files_per_s=1500.0,
+        meta_read_files_per_s=800.0,
+        meta_unlink_files_per_s=600.0,
+    )
+    codes = {a.code for a in _evaluate_storage_anomalies(fake)}
+    assert "STORAGE_CACHE_ILLUSION" in codes
+    assert "STORAGE_METADATA_SLOW" in codes
+
+    ram_mount = MountSpec(
+        mountpoint="/dev/shm",
+        device="tmpfs",
+        fstype="tmpfs",
+        total_bytes=8 * 1024**3,
+        free_bytes=7 * 1024**3,
+        is_ram_backed=True,
+        writable=True,
+    )
+    assert ram_mount.is_ram_backed is True

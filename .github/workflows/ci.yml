@@ -1,0 +1,70 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  actionlint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Lint GitHub Actions workflows
+        env:
+          VERSION: 1.7.12
+          SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+        run: |
+          archive="actionlint_${VERSION}_linux_amd64.tar.gz"
+          curl --fail --silent --show-error --location --output "$RUNNER_TEMP/$archive" \
+            "https://github.com/rhysd/actionlint/releases/download/v${VERSION}/$archive"
+          printf '%s  %s\n' "$SHA256" "$RUNNER_TEMP/$archive" | sha256sum --check
+          tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP" actionlint
+          "$RUNNER_TEMP/actionlint"
+
+  validate:
+    name: validate (cpu)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+      - name: Set up Python and sync dependencies
+        run: |
+          uv python install
+          uv sync --extra cpu --extra dev --locked
+      - name: Lint and format check
+        run: |
+          uv run --no-sync ruff check .
+          uv run --no-sync ruff format --check .
+      - name: Static type check
+        run: uv run --no-sync mypy src tests scripts
+      - name: Lint Markdown documentation
+        run: npx --yes markdownlint-cli2@0.24.2
+      - name: Run test suite
+        run: uv run --no-sync pytest
+      - name: Build distribution wheel and check git whitespace
+        run: |
+          uv build
+          git diff --check
+
+  check:
+    name: check
+    if: ${{ always() }}
+    needs: [validate, actionlint]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require validation and workflow lint to pass
+        env:
+          VALIDATE: ${{ needs.validate.result }}
+          ACTIONLINT: ${{ needs.actionlint.result }}
+        run: test "$VALIDATE" = success && test "$ACTIONLINT" = success

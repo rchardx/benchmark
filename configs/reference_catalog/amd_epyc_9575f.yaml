@@ -1,0 +1,18 @@
+ref_id: amd_epyc_9575f
+display_name: "AMD EPYC 9575F 64-Core (5th Gen Turin, Zen 5)"
+device_kind: cpu
+vendor: amd
+arch: zen5_turin
+sm_or_cu_count: 64
+physical_sm_or_cu_count: 64
+llc_cache_mb: 256.0
+memory_capacity_gb: 1536.0
+memory_bw_gbps: 614.4
+pcie_max_gen: 5
+pcie_max_width: 128
+tdp_watts: 400.0
+dense_tflops:
+  fp64: 9.22
+  fp32: 18.43
+  bf16: 36.86
+notes: "Per-socket specs for EPYC 9575F (64C/128T, 3.3GHz base / 4.5GHz all-core / 5.0GHz boost, 12-ch DDR5-6400, dual 512-bit AVX-512 FMA pipes). Optional comparison card only."

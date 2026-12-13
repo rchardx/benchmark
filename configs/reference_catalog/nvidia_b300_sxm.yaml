@@ -1,0 +1,31 @@
+ref_id: nvidia_b300_sxm
+display_name: "NVIDIA HGX B300 SXM (Blackwell Ultra)"
+device_kind: gpu
+vendor: nvidia
+arch: sm_103a
+sm_or_cu_count: 148
+physical_sm_or_cu_count: 160
+llc_cache_mb: 126.0
+memory_capacity_gb: 288.0
+memory_bw_gbps: 8000.0
+scale_up_interconnect_type: nvlink_5
+scale_up_unidir_bw_gbps: 900.0
+scale_up_bidir_bw_gbps: 1800.0
+pcie_max_gen: 6
+pcie_max_width: 16
+tdp_watts: 1100.0
+dense_tflops:
+  fp64: 1.25
+  fp32: 75.0
+  tf32: 1125.0
+  bf16: 2250.0
+  fp16: 2250.0
+  fp8_e4m3: 4500.0
+  nvfp4: 13500.0
+sparse_2_4_tflops:
+  tf32: 2250.0
+  bf16: 4500.0
+  fp16: 4500.0
+  fp8_e4m3: 9000.0
+  nvfp4: 18000.0
+notes: "Per-GPU dense specs for HGX B300 SXM (1100W bin, 148 active / 160 physical SMs). Optional comparison card only."

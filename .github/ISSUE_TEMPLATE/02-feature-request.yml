@@ -1,0 +1,51 @@
+name: Feature request
+description: Propose a new benchmark probe, diagnostic check, or user-facing improvement.
+labels:
+  - enhancement
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Write in English. Follow the feature proposal principles in CONTRIBUTING.md:
+        solve a concrete L0->L4 diagnostic gap with the smallest complete scope, and
+        state explicit non-goals and observable acceptance criteria.
+  - type: dropdown
+    id: module
+    attributes:
+      label: Affected module or area
+      description: Select the target benchmark stage or proposal area.
+      options:
+        - probe (L0 discovery / fingerprint / telemetry)
+        - microbench (L1 CPU / GPU / Interconnect / Collectives / Storage / Stability)
+        - opbench (L2 isolated LLM operators / comm overlap)
+        - roofline (L3 analytical roofline / waterfall predictor)
+        - llmbench (L4 synthetic Qwen3-1.7B train / infer)
+        - reporting / compare
+        - cli / config
+        - Repository / CI / Docs
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem and motivation
+      description: What concrete hardware or LLM performance question does this proposal solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+      description: Describe the intended metrics, backend parity (CUDA/ROCm/CPU), and explicit non-goals.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Optional external tools, workarounds, or alternative designs you considered.
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Observable acceptance criteria
+      description: Optional list of concrete, independently verifiable outcomes.

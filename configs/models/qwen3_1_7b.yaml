@@ -1,0 +1,18 @@
+model_id: qwen3_1_7b
+display_name: "Qwen3-1.7B (Canonical Synthetic Benchmark)"
+hf_model_type: qwen3
+arch:
+  hidden_size: 2048
+  intermediate_size: 6144
+  num_hidden_layers: 28
+  num_attention_heads: 16
+  num_key_value_heads: 8
+  head_dim: 128
+  vocab_size: 151936
+  tie_word_embeddings: true
+  rms_norm_eps: 1.0e-6
+  rope_theta: 1000000.0
+  hidden_act: silu
+  attention_bias: false
+  max_position_embeddings: 40960
+  use_qk_norm: true

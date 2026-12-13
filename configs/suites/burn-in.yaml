@@ -1,0 +1,73 @@
+suite_id: burn-in
+description: "Full cluster sign-off acceptance suite: complete L0->L4 + 30-min sustained Tensor+HBM power-virus burn-in"
+stats_overrides:
+  warmup_iters: 25
+  min_warmup_ms: 200.0
+  min_measure_iters: 50
+  max_measure_iters: 500
+  min_measure_ms: 500.0
+  target_cv_pct: 1.0
+  min_cold_cache_buffer_mb: 1024
+stages:
+  l0_probe:
+    enabled: true
+  l1_micro:
+    enabled: true
+    run_cpu: true
+    run_gpu: true
+    run_interconnect: true
+    run_collectives: true
+    collective_sizes_bytes: [4096, 65536, 1048576, 26214400, 104857600, 536870912, 1073741824, 3441150000, 4294967296]
+    filesystem:
+      enabled: true
+      mounts: auto
+      seq_file_size_mb: 4096
+      seq_block_size_kb: 4096
+      rand_file_size_mb: 1024
+      rand_block_sizes_kb: [4, 64]
+      metadata_file_count: 1000
+      max_free_disk_fraction: 0.15
+      prefer_fio: true
+      test_gds: true
+    stability:
+      enabled: true
+      burn_duration_seconds: 1800.0
+      max_clock_droop_pct: 3.0
+  l2_opbench:
+    enabled: true
+    token_counts: [2048, 8192, 32768, 65536]
+    seq_lengths: [2048, 4096, 8192, 32768]
+    run_comm_overlap: true
+    overlap_msg_sizes_bytes: [26214400, 100663296, 104857600]
+  l3_roofline:
+    enabled: true
+    compute_waterfall: true
+  l4_llm:
+    enabled: true
+    adaptive_batch: true
+    run_training: true
+    run_inference: true
+    dp_modes: [single_gpu, ddp, fsdp2]
+    train_points:
+      - { micro_batch_size: 1, seq_len: 2048, grad_accum_steps: 1 }
+      - { micro_batch_size: 4, seq_len: 4096, grad_accum_steps: 1 }
+      - { micro_batch_size: 4, seq_len: 4096, grad_accum_steps: 4 }
+      - { micro_batch_size: 8, seq_len: 4096, grad_accum_steps: 1 }
+      - { micro_batch_size: 16, seq_len: 4096, grad_accum_steps: 1 }
+      - { micro_batch_size: 16, seq_len: 4096, grad_accum_steps: 4 }
+      - { micro_batch_size: 2, seq_len: 32768, grad_accum_steps: 1 }
+    infer_prefill_points:
+      - { batch_size: 1, seq_len: 512 }
+      - { batch_size: 1, seq_len: 2048 }
+      - { batch_size: 1, seq_len: 8192 }
+      - { batch_size: 1, seq_len: 32768 }
+      - { batch_size: 32, seq_len: 2048 }
+    infer_decode_points:
+      - { batch_size: 1, context_len: 1024, gen_tokens: 32 }
+      - { batch_size: 1, context_len: 4096, gen_tokens: 32 }
+      - { batch_size: 8, context_len: 4096, gen_tokens: 32 }
+      - { batch_size: 64, context_len: 4096, gen_tokens: 32 }
+      - { batch_size: 256, context_len: 4096, gen_tokens: 32 }
+      - { batch_size: 512, context_len: 4096, gen_tokens: 32 }
+    use_cuda_graphs: true
+    logits_to_keep: 1

@@ -1,0 +1,13 @@
+globs: ["**/*.md"]
+gitignore: true
+config:
+  MD013: false
+  MD060:
+    style: compact
+overrides:
+  - filter: [.github/pull_request_template.md]
+    combine: merge
+    config:
+      MD041: false
+      # Commit messages require bullets immediately after Key changes.
+      MD032: false

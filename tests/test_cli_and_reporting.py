@@ -1,0 +1,1103 @@
+"""Tests for Wave-2 Track D: orchestrator, Rich/Markdown/Plotly reporting, Parquet export, compare, and CLI."""
+
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+
+import pyarrow.parquet as pq
+import pytest
+from typer.testing import CliRunner
+
+import bench.cli.main as cli_main
+from bench.config import (
+    BenchmarkConfig,
+    load_benchmark_config,
+    load_model_spec,
+    load_reference_card,
+)
+from bench.core.models import (
+    Anomaly,
+    BatchSearch,
+    CollectivePointRow,
+    CollectivesResult,
+    CommOverlapRow,
+    CpuMicroResult,
+    CpuSpec,
+    EnvironmentFingerprint,
+    ExitCode,
+    FilesystemMountResult,
+    GemmSample,
+    GemmSweep,
+    GpuMicroResult,
+    GpuSpec,
+    InferRow,
+    InterconnectP2PResult,
+    L0ProbeResult,
+    L2OpResult,
+    L3RooflineResult,
+    L4LLMResult,
+    MountSpec,
+    NicSpec,
+    OpBenchRow,
+    PredictedWorkloadPoint,
+    RidgePoint,
+    RunManifest,
+    StabilityResult,
+    TelemetrySample,
+    TimingSummary,
+    TrainRow,
+    WaterfallBuckets,
+    inference_key,
+)
+from bench.core.orchestrator import StageRunners, execute_benchmark_run
+from bench.reporting import (
+    MAX_AGENT_DIGEST_BYTES,
+    compare_run_to_reference,
+    compare_runs,
+    export_run_bundle,
+    load_run_bundle,
+    make_agent_digest,
+    render_comparison_terminal,
+    render_probe_summary,
+    render_run_dashboard,
+)
+
+
+def _sample_timing(p50: float) -> TimingSummary:
+    return TimingSummary.from_samples_ms([p50 * 0.99, p50, p50, p50 * 1.02], warmup_iters=5)
+
+
+def _make_dp8_stage_runners(tmp_mount: Path, *, with_warning: bool = True) -> StageRunners:
+    def _l0(_cfg: BenchmarkConfig) -> tuple[L0ProbeResult, list[Anomaly]]:
+        gpus = [
+            GpuSpec(
+                index=i,
+                vendor="nvidia",
+                name="NVIDIA HGX B300",
+                pci_bus_id=f"0000:{0x10 + i:02x}:00.0",
+                numa_node=0 if i < 4 else 1,
+                arch_code="sm_103a",
+                compute_capability="10.3",
+                reported_sm_cu_count=148,
+                active_sm_cu_count=148,
+                l2_or_llc_bytes=126 * 1024 * 1024,
+                vram_total_bytes=288_000_000_000,
+                vram_free_bytes=275_000_000_000,
+                power_limit_watts=1100.0,
+                pcie_current_gen=5,
+                pcie_current_width=16,
+                pcie_max_gen=6,
+                pcie_max_width=16,
+                derived_mem_bw_spec_gbps=8000.0,
+                derived_dense_tflops_spec={"bf16": 2250.0, "fp8_e4m3": 4500.0, "nvfp4": 13500.0},
+            )
+            for i in range(8)
+        ]
+        fp = EnvironmentFingerprint(
+            hostname="gpu-node-07",
+            os_release="Ubuntu 24.04",
+            kernel_version="6.8.0-51-generic",
+            nps_mode="NPS1",
+            cpu_governor="performance",
+            numa_balancing=0,
+            thp_enabled="madvise",
+            gpu_driver_version="575.51.02",
+            runtime_toolkit_version="12.8",
+            p2p_fabric_type="nvlink_5_nvswitch",
+            python_version="3.12.14",
+            torch_version="2.9.1+cu128",
+            triton_version="3.5.1",
+            liger_version="0.8.6",
+            torchao_version="0.17.0+cu128",
+        )
+        l0 = L0ProbeResult(
+            timestamp_utc="2026-12-13T15:30:00Z",
+            backend="cuda",
+            cpu=CpuSpec(
+                vendor="AuthenticAMD",
+                brand="AMD EPYC 9575F 64-Core Processor",
+                arch="x86_64",
+                sockets=2,
+                physical_cores=128,
+                logical_cpus=256,
+                numa_nodes=2,
+                total_ram_bytes=1536 * 1024**3,
+                free_ram_bytes=1400 * 1024**3,
+                derived_mem_bw_spec_gbps=1228.8,
+                derived_dense_tflops_spec={"fp32": 36.86, "bf16": 73.72},
+            ),
+            gpus=gpus,
+            mounts=[
+                MountSpec(
+                    mountpoint=str(tmp_mount),
+                    device="/dev/nvme0n1p1",
+                    fstype="xfs",
+                    total_bytes=2000 * 1024**3,
+                    free_bytes=1500 * 1024**3,
+                )
+            ],
+            nics=[
+                NicSpec(
+                    name="mlx5_0",
+                    ib_dev="mlx5_0",
+                    link_layer="InfiniBand",
+                    active_rate_gbps=800.0,
+                    mtu=4096,
+                )
+            ],
+            fingerprint=fp,
+        )
+        return l0, []
+
+    class _FakeSampler:
+        def __init__(self, hz: int) -> None:
+            self.hz = hz
+            self.stage = "init"
+
+        def set_stage(self, stage: str) -> None:
+            self.stage = stage
+
+        def start(self) -> None:
+            pass
+
+        def stop(self) -> list[TelemetrySample]:
+            return [
+                TelemetrySample(
+                    timestamp_s=0.1 * i,
+                    device_index=0,
+                    stage=self.stage,
+                    sm_clock_mhz=1980.0 - i,
+                    power_watts=1042.0,
+                    temp_c=61.0 + 0.2 * i,
+                    mem_temp_c=65.0 + 0.2 * i,
+                    util_pct=96.0,
+                    cpu_util_pct=18.0,
+                )
+                for i in range(6)
+            ]
+
+    def _cpu(_cfg: BenchmarkConfig, _l0: L0ProbeResult) -> CpuMicroResult:
+        return CpuMicroResult(
+            stream_triad_gbps=984.6,
+            cache_latency_ladder_ns={
+                "16KB_L1": 1.1,
+                "256KB_L2": 3.4,
+                "32MB_L3": 14.2,
+                "256MB_DRAM": 78.4,
+            },
+            compute_tflops={"bf16": 61.4, "fp32": 31.2},
+            eager_dispatch_latency_us=3.4,
+            graph_launch_latency_us=0.42,
+            bpe_tokenizer_mtok_per_s=94.2,
+        )
+
+    def _gpu(_cfg: BenchmarkConfig, _l0: L0ProbeResult) -> GpuMicroResult:
+        return GpuMicroResult(
+            active_sm_cu_verified=148,
+            load_clock_mhz=1965.0,
+            cache_latency_ladder_ns={"16KB_L1": 14.9, "4MB_L2": 186.4, "256MB_HBM": 311.3},
+            hbm_triad_gbps=6960.0,
+            mamf_tflops={"bf16": 1935.0, "fp8_e4m3": 3735.0, "nvfp4": 10260.0},
+            tier3_status="nvrtc_ok",
+        )
+
+    def _ic(_cfg: BenchmarkConfig, _l0: L0ProbeResult) -> InterconnectP2PResult:
+        p2p_bi = [[0.0 if i == j else 1562.0 for j in range(8)] for i in range(8)]
+        p2p_uni = [[0.0 if i == j else 812.4 for j in range(8)] for i in range(8)]
+        p2p_lat = [[0.0 if i == j else 1.35 for j in range(8)] for i in range(8)]
+        return InterconnectP2PResult(
+            host_to_device_pinned_gbps=55.4,
+            device_to_host_pinned_gbps=54.8,
+            bidir_h2d_d2h_gbps=98.2,
+            fabric_type="nvlink_5_nvswitch",
+            p2p_unidir_matrix_gbps=p2p_uni,
+            p2p_bidir_matrix_gbps=p2p_bi,
+            p2p_latency_matrix_us=p2p_lat,
+            p2p_unidir_median_gbps=812.4,
+            p2p_bidir_median_gbps=1562.0,
+            p2p_symmetry_ratio=0.989,
+            gdr_verified=True,
+        )
+
+    def _coll(_cfg: BenchmarkConfig, _l0: L0ProbeResult) -> CollectivesResult:
+        return CollectivesResult(
+            rows=[
+                CollectivePointRow(
+                    collective="AllReduce",
+                    size_bytes=26_214_400,
+                    label="PyTorch DDP Default Bucket",
+                    ranks=8,
+                    algbw_gbps=368.0,
+                    busbw_gbps=644.0,
+                    latency_p50_us=71.23,
+                    jitter_p99_over_p50=1.05,
+                ),
+                CollectivePointRow(
+                    collective="AllReduce",
+                    size_bytes=3_441_150_000,
+                    label="Full Qwen3-1.7B BF16 Grads",
+                    ranks=8,
+                    algbw_gbps=452.0,
+                    busbw_gbps=791.0,
+                    latency_p50_us=7613.0,
+                    jitter_p99_over_p50=1.03,
+                ),
+                CollectivePointRow(
+                    collective="AllToAll",
+                    size_bytes=67_108_864,
+                    label="Bisection Stress",
+                    ranks=8,
+                    algbw_gbps=469.2,
+                    busbw_gbps=410.6,
+                    latency_p50_us=143.03,
+                    jitter_p99_over_p50=1.06,
+                ),
+            ]
+        )
+
+    def _fs(fs_cfg, mounts, scratch):  # type: ignore[no-untyped-def]
+        _ = fs_cfg
+        # Create an actual temporary scratch file to confirm orchestrator cleans it to 0 bytes!
+        f = scratch.allocate_file_path(mounts[0].mountpoint, "io_test.bin", expected_bytes=4096)
+        f.write_bytes(b"z" * 4096)
+        rows = [
+            FilesystemMountResult(
+                mountpoint=mounts[0].mountpoint,
+                fstype="xfs",
+                engine="native_odirect",
+                scratch_bytes_tested=256 * 1024**2,
+                seq_read_4m_cold_gbps=12.40,
+                seq_read_4m_warm_gbps=46.80,
+                warm_over_cold_read_ratio=3.77,
+                seq_write_4m_odirect_gbps=9.85,
+                seq_write_4m_buffered_fsync_gbps=9.60,
+                rand_read_4k_cold_iops=842_000.0,
+                rand_read_4k_cold_p50_us=42.0,
+                rand_read_4k_cold_p99_us=118.0,
+                meta_create_files_per_s=38_400.0,
+                meta_stat_files_per_s=92_000.0,
+                meta_read_files_per_s=64_000.0,
+                meta_unlink_files_per_s=51_200.0,
+            ),
+            FilesystemMountResult(
+                mountpoint="/mnt/shared_nfs",
+                fstype="nfs4",
+                engine="native_odirect",
+                scratch_bytes_tested=256 * 1024**2,
+                seq_read_4m_cold_gbps=1.18,
+                seq_read_4m_warm_gbps=38.40,
+                warm_over_cold_read_ratio=32.54,
+                seq_write_4m_odirect_gbps=0.62,
+                seq_write_4m_buffered_fsync_gbps=0.58,
+                rand_read_4k_cold_iops=14_200.0,
+                rand_read_4k_cold_p50_us=920.0,
+                rand_read_4k_cold_p99_us=4800.0,
+                meta_create_files_per_s=420.0,
+                meta_stat_files_per_s=1100.0,
+                meta_read_files_per_s=780.0,
+                meta_unlink_files_per_s=610.0,
+            ),
+        ]
+        anoms = (
+            [
+                Anomaly(
+                    code="STORAGE_CACHE_ILLUSION",
+                    severity="warning",
+                    target="/mnt/shared_nfs",
+                    detail="Warm page-cache read (38.40 GB/s) is 32.5x cold O_DIRECT (1.18 GB/s).",
+                    remediation="Stage checkpoints to local NVMe and flush asynchronously.",
+                )
+            ]
+            if with_warning
+            else []
+        )
+        return rows, anoms
+
+    def _stab(_cfg: BenchmarkConfig, _l0: L0ProbeResult) -> tuple[StabilityResult, list[Anomaly]]:
+        return (
+            StabilityResult(
+                duration_seconds=5.0,
+                initial_clock_mhz=1980.0,
+                final_clock_mhz=1945.0,
+                clock_droop_pct=-1.77,
+                mean_power_watts=1088.0,
+                max_temp_c=64.0,
+            ),
+            [],
+        )
+
+    def _l2(_cfg, _spec, _l0, _l1):  # type: ignore[no-untyped-def]
+        return (
+            L2OpResult(
+                ops=[
+                    OpBenchRow(
+                        op_name="mlp_gate_up",
+                        category="gemm",
+                        shape_desc="[32768, 2048]x[2048, 12288]",
+                        dtype="bf16",
+                        flops=1.649e12,
+                        bytes_accessed=1.01e9,
+                        arithmetic_intensity=1632.0,
+                        timing=_sample_timing(0.91),
+                        achieved_tflops=1812.0,
+                        achieved_gbps=1110.0,
+                        kernel_efficiency_pct=93.6,
+                    ),
+                    OpBenchRow(
+                        op_name="swiglu_mlp",
+                        category="norm_act_rope",
+                        shape_desc="[4096, 2048, 6144]",
+                        dtype="bf16",
+                        flops=6.18e11,
+                        bytes_accessed=5.20e8,
+                        arithmetic_intensity=1189.5,
+                        timing=_sample_timing(0.36),
+                        achieved_tflops=1716.7,
+                        achieved_gbps=1444.4,
+                        kernel_efficiency_pct=88.7,
+                    ),
+                    OpBenchRow(
+                        op_name="rmsnorm",
+                        category="norm_act_rope",
+                        shape_desc="[4096, 2048]",
+                        dtype="bf16",
+                        flops=4.19e7,
+                        bytes_accessed=3.36e7,
+                        arithmetic_intensity=1.25,
+                        timing=_sample_timing(0.005),
+                        achieved_tflops=8.38,
+                        achieved_gbps=6720.0,
+                        kernel_efficiency_pct=96.5,
+                    ),
+                ],
+                comm_overlaps=[
+                    CommOverlapRow(
+                        label="GEMM(0.440ms) + 25MiB DDP AR",
+                        gemm_shape="[32768,2048]x[2048,6144]",
+                        collective="AllReduce",
+                        msg_size_bytes=26_214_400,
+                        gemm_alone_ms=0.440,
+                        comm_alone_ms=0.0712,
+                        serial_sum_ms=0.5112,
+                        concurrent_ms=0.451,
+                        overlap_efficiency_pct=84.55,
+                        sm_contention_slowdown_pct=2.50,
+                    )
+                ],
+            ),
+            [],
+        )
+
+    def _l4(_cfg, _spec, _l0, _l1):  # type: ignore[no-untyped-def]
+        return (
+            L4LLMResult(
+                train_rows=[
+                    TrainRow(
+                        dtype="bf16",
+                        parallel_mode="single_gpu",
+                        checkpointed=True,
+                        world_size=1,
+                        micro_batch_size=16,
+                        seq_len=4096,
+                        grad_accum_steps=1,
+                        tokens_per_step_per_gpu=65536,
+                        global_tokens_per_step=65536,
+                        flops_per_step_per_gpu=768.87e12,
+                        timing=_sample_timing(472.0),
+                        time_per_micro_step_ms=472.0,
+                        tokens_per_sec_per_gpu=138847.5,
+                        tokens_per_sec_node=138847.5,
+                        achieved_tflops_per_gpu=1628.9,
+                        empirical_mfu_pct=84.18,
+                        spec_mfu_pct=72.40,
+                        weak_scaling_efficiency_pct=100.0,
+                    ),
+                    TrainRow(
+                        dtype="bf16",
+                        parallel_mode="ddp",
+                        world_size=8,
+                        micro_batch_size=16,
+                        seq_len=4096,
+                        grad_accum_steps=1,
+                        tokens_per_step_per_gpu=65536,
+                        global_tokens_per_step=524288,
+                        flops_per_step_per_gpu=768.87e12,
+                        comm_bus_volume_gb_per_step=6.022,
+                        timing=_sample_timing(478.5),
+                        time_per_micro_step_ms=478.5,
+                        tokens_per_sec_per_gpu=136961.3,
+                        tokens_per_sec_node=1095690.7,
+                        achieved_tflops_per_gpu=1606.8,
+                        empirical_mfu_pct=83.04,
+                        spec_mfu_pct=71.41,
+                        weak_scaling_efficiency_pct=98.64,
+                        exposed_comm_ms=6.50,
+                        comm_overlap_pct=77.5,
+                    ),
+                    TrainRow(
+                        dtype="bf16",
+                        parallel_mode="fsdp2",
+                        world_size=8,
+                        micro_batch_size=8,
+                        seq_len=4096,
+                        grad_accum_steps=2,
+                        tokens_per_step_per_gpu=65536,
+                        global_tokens_per_step=524288,
+                        flops_per_step_per_gpu=768.87e12,
+                        comm_bus_volume_gb_per_step=9.033,
+                        timing=_sample_timing(498.0),
+                        time_per_micro_step_ms=249.0,
+                        tokens_per_sec_per_gpu=131598.4,
+                        tokens_per_sec_node=1052787.1,
+                        achieved_tflops_per_gpu=1543.9,
+                        empirical_mfu_pct=79.79,
+                        spec_mfu_pct=68.62,
+                        weak_scaling_efficiency_pct=94.78,
+                        exposed_comm_ms=26.0,
+                        tokens_per_joule=126.29,
+                    ),
+                ],
+                infer_rows=[
+                    InferRow(
+                        phase="prefill",
+                        dtype="bf16",
+                        kv_dtype="bf16",
+                        world_size=8,
+                        dp_replicas=8,
+                        batch_size=1,
+                        seq_or_context_len=8192,
+                        kv_cache_gb_per_gpu=0.94,
+                        model_weights_gb_per_gpu=3.44,
+                        timing=_sample_timing(22.34),
+                        ttft_p50_ms=22.34,
+                        ttft_p99_ms=22.90,
+                        tokens_per_sec_per_gpu=366642.0,
+                        tokens_per_sec_per_user=366642.0,
+                        tokens_per_sec_node=2933136.0,
+                        empirical_mfu_pct=83.0,
+                    ),
+                    InferRow(
+                        phase="decode",
+                        dtype="nvfp4",
+                        kv_dtype="fp8_e4m3",
+                        world_size=8,
+                        dp_replicas=8,
+                        batch_size=256,
+                        seq_or_context_len=4096,
+                        gen_tokens=32,
+                        kv_cache_gb_per_gpu=60.13,
+                        model_weights_gb_per_gpu=0.97,
+                        cuda_graph_enabled=True,
+                        timing=_sample_timing(9.975),
+                        tpot_p50_ms=9.975,
+                        tpot_p99_ms=10.21,
+                        tokens_per_sec_per_gpu=25663.0,
+                        tokens_per_sec_per_user=100.25,
+                        tokens_per_sec_node=205304.3,
+                        empirical_bwu_pct=88.0,
+                    ),
+                ],
+            ),
+            [],
+        )
+
+    def _l3(_cfg, _spec, _l0, _l1, _l2, l4):  # type: ignore[no-untyped-def]
+        key = "fsdp2_bf16_b8_s4096_ga2"
+        waterfalls = {}
+        if l4 is not None:
+            waterfalls[key] = WaterfallBuckets(
+                l0_ideal_ms=341.72,
+                l1_empirical_floor_ms=397.35,
+                b1_thermal_clock_droop_ms=55.63,
+                b2_kernel_maturity_ms=49.85,
+                b3_wave_epilogue_quant_ms=14.80,
+                b5_exposed_comm_contention_ms=24.50,
+                b4_cpu_framework_launch_ms=7.80,
+                b6_mem_sync_residual_ms=3.70,
+                l2_op_sum_ms=462.00,
+                l3_predicted_ms=486.50,
+                l4_measured_ms=498.00,
+                l3_to_l4_residual_pct=2.31,
+            )
+        return (
+            L3RooflineResult(
+                ridge_points=[
+                    RidgePoint(
+                        dtype="bf16",
+                        spec_peak_tflops=2250.0,
+                        spec_bw_gbps=8000.0,
+                        spec_ridge_flop_per_byte=281.25,
+                        empirical_mamf_tflops=1935.0,
+                        empirical_bw_gbps=6960.0,
+                        empirical_ridge_flop_per_byte=278.02,
+                    )
+                ],
+                predictions=[
+                    PredictedWorkloadPoint(
+                        workload_type="train",
+                        key=key,
+                        dtype="bf16",
+                        l0_ideal_ms=341.72,
+                        l1_floor_ms=397.35,
+                        predicted_ms=486.50,
+                        dominant_bound="compute",
+                    )
+                ],
+                waterfalls=waterfalls,
+            ),
+            [],
+        )
+
+    return StageRunners(
+        run_l0_probe=_l0,
+        telemetry_factory=_FakeSampler,
+        run_cpu_microbench=_cpu,
+        run_gpu_microbench=_gpu,
+        run_interconnect_microbench=_ic,
+        run_collectives_microbench=_coll,
+        run_filesystem_benchmarks=_fs,
+        run_stability_microbench=_stab,
+        run_l2_opbench=_l2,
+        run_l3_roofline=_l3,
+        run_l4_llmbench=_l4,
+    )
+
+
+def test_orchestrator_full_export_and_offline_html_parquet(tmp_path: Path) -> None:
+    mount_dir = tmp_path / "mount_nvme"
+    mount_dir.mkdir()
+    out_dir = tmp_path / "runs"
+
+    cfg = load_benchmark_config(suite="quick", output_dir=out_dir)
+    runners = _make_dp8_stage_runners(mount_dir, with_warning=True)
+    bundle, run_dir = execute_benchmark_run(cfg, json_mode=True, runners=runners)
+
+    assert bundle.digest.exit_code == int(ExitCode.COMPLETED_WITH_WARNINGS)
+    assert bundle.digest.scratch_cleaned is True
+    assert bundle.digest.residual_scratch_bytes == 0
+    assert not list(mount_dir.glob(".bench_scratch_*"))
+
+    # Verify all 8 canonical artifacts exist and runs/latest symlink resolves
+    expected_files = (
+        "summary.md",
+        "report.html",
+        "agent_digest.json",
+        "results.json",
+        "manifest.json",
+        "metrics.parquet",
+        "telemetry.parquet",
+        "events.jsonl",
+    )
+    for fname in expected_files:
+        assert (run_dir / fname).is_file(), f"Missing artifact {fname}"
+    assert (out_dir / "latest").is_symlink()
+    assert (out_dir / "latest").resolve() == run_dir.resolve()
+
+    # Verify agent_digest.json < 4 KB budget
+    digest_bytes = (run_dir / "agent_digest.json").read_bytes()
+    assert len(digest_bytes) < MAX_AGENT_DIGEST_BYTES
+
+    # Verify summary.md & Rich terminal dashboard contain DP8, Cold-vs-Warm FS, and Waterfall
+    md_text = (run_dir / "summary.md").read_text(encoding="utf-8")
+    assert "DP8 DDP" in md_text
+    assert "DP8 FSDP2" in md_text
+    assert "1716.7 TFLOPS" in md_text
+    assert "6720.0 GB/s" in md_text
+    assert "32.5x" in md_text
+    assert "STORAGE_CACHE_ILLUSION" in md_text
+    assert "Loss Waterfall" not in md_text
+    assert "Where Does Training Step Time Go?" in md_text
+    # Enforce English-only (zero CJK characters in generated Markdown)
+    assert not re.search(r"[\u4e00-\u9fff]", md_text)
+
+    term_text = render_run_dashboard(bundle, run_dir=run_dir)
+    assert "1B. Inter-GPU Communication Matrix" in term_text
+    assert "2. Filesystem Speed Matrix" in term_text
+    assert "3A. Qwen3-1.7B Single-GPU vs. DP=N Training" in term_text
+    assert "4. Step-Time Breakdown (L0 -> L4)" in term_text
+    assert "Loss Waterfall" not in term_text
+
+    # Verify report.html is 100% offline and covers all 5 first-class UX requirements
+    html_text = (run_dir / "report.html").read_text(encoding="utf-8")
+    assert "Plotly.newPlot" in html_text
+    assert '<script src="http' not in html_text.lower()
+    assert '<link href="http' not in html_text.lower()
+    assert "markers+text" not in html_text
+    assert "Loss Waterfall" not in html_text
+    assert "Where Does Training Step Time Go?" in html_text
+    # The 498 ms FSDP2 step has two 249 ms micro-steps; the closest micro-step is DDP.
+    assert '<div class="pill-v">79.8%</div>' in html_text
+    assert html_text.count('class="kpi-card"') == 8
+    for tab_id in ("tab-summary", "tab-roofline", "tab-steptime", "tab-fabric", "tab-workloads"):
+        assert f'id="{tab_id}"' in html_text
+    for tbl_id in (
+        "tbl-l0-fingerprint",
+        "tbl-l1-ceilings",
+        "tbl-latency-ladder",
+        "tbl-l4-headline",
+        "tbl-ridge-points",
+        "tbl-l2-ops",
+        "tbl-l2-overlap",
+        "tbl-step-time-0",
+        "tbl-interconnect",
+        "tbl-collectives",
+        "tbl-filesystem",
+        "tbl-train-dist",
+        "tbl-infer-dist",
+    ):
+        assert html_text.count(f'id="{tbl_id}"') == 1
+    for subplot_title in (
+        "GPU Clock Frequency (MHz)",
+        "GPU Power Draw (W)",
+        "Compute Utilization (%)",
+    ):
+        assert subplot_title in html_text
+    assert "GPU Temperature (°C)" in html_text or r"GPU Temperature (\u00b0C)" in html_text
+    assert '"yaxis4"' in html_text
+    assert "Training Throughput and Empirical-MFU by Regime" in html_text
+    assert "Training regime (mode, dtype, B, S, GA, batch selection)" in html_text
+    assert "GPU memory temp" in html_text and "256MB_VRAM" in html_text
+
+    assert bundle.l2 is not None
+    timing = bundle.l2.ops[0].timing
+    for report in (md_text, html_text):
+        assert "p50 / p99 / max (µs)" in report and "Samples / timed ms" in report
+        assert (
+            f"{timing.p50_ms * 1000:,.2f} / {timing.p99_ms * 1000:,.2f} / {timing.max_ms * 1000:,.2f}"
+            in report
+        )
+        assert "Report glossary" in report
+        assert "L0 identifies hardware" in report and "L1 measures hardware ceilings" in report
+        assert "L2 times isolated operators" in report and "L3 models the roofline" in report
+        assert "L4 measures end-to-end training and inference" in report
+        assert "CPU STREAM and GPU BabelStream" in report
+        assert "two reads and one write" in report
+        assert "logical bytes" in report and "hardware counters" in report
+        assert "HBM BabelStream" not in report and "Tensor+HBM" not in report
+        assert "B / S / GA" in report and "ga2 means two micro-steps" in report
+        assert "Training throughput x-axis" in report
+        assert "not independently measured causes" in report
+        assert "Activation checkpointing" in report
+        assert "984.6 GB/s" in report and "6960.0 GB/s" in report
+
+    assert bundle.l1 is not None and bundle.l4 is not None
+    train = bundle.l4.train_rows[0]
+    cv = f"{train.timing.cv_pct:.2f}%"
+    assert f"fixed | yes | 472.00 ms | {cv} |" in md_text
+    assert "fixed | no | 478.50 ms" in md_text
+    assert f"<td>yes</td><td>472.00 ms / micro-step</td><td>{cv}</td>" in html_text
+    assert "<td>fixed</td><td>yes</td>" in html_text
+    for ir in bundle.l4.infer_rows:
+        row = next(line for line in md_text.splitlines() if line.startswith(f"| `{ir.phase}`"))
+        assert f"ms | {ir.timing.cv_pct:.2f}% |" in row
+        assert f"<td>{ir.timing.p99_ms:.3f}</td><td>{ir.timing.cv_pct:.2f}%</td>" in html_text
+
+    # Verify adaptive 1-GPU / 1-row training chart & pointer-chasing ladder (no empty >=2 GPUs box)
+    single_gpu_bundle = bundle.model_copy(
+        update={
+            "l0": bundle.l0.model_copy(update={"gpus": bundle.l0.gpus[:1]}),
+            "l1": bundle.l1.model_copy(
+                update={
+                    "cpu": CpuMicroResult(stream_triad_gbps=0.0),
+                    "collectives": None,
+                    "interconnect": bundle.l1.interconnect.model_copy(
+                        update={
+                            "fabric_type": "single_gpu",
+                            "p2p_unidir_matrix_gbps": [],
+                            "p2p_bidir_matrix_gbps": [],
+                            "p2p_latency_matrix_us": [],
+                            "p2p_unidir_median_gbps": None,
+                            "p2p_bidir_median_gbps": None,
+                        }
+                    )
+                    if bundle.l1.interconnect is not None
+                    else None,
+                }
+            ),
+            "l4": bundle.l4.model_copy(update={"train_rows": bundle.l4.train_rows[:1]}),
+        }
+    )
+    single_dir = export_run_bundle(
+        single_gpu_bundle.model_copy(
+            update={
+                "manifest": single_gpu_bundle.manifest.model_copy(
+                    update={"run_id": "single_gpu_ux"}
+                )
+            }
+        ),
+        out_dir,
+    )
+    single_html = (single_dir / "report.html").read_text(encoding="utf-8")
+    assert "Cross-Stage Hardware Efficiency (% of Ceiling)" in single_html
+    single_metrics = pq.read_table(single_dir / "metrics.parquet").to_pylist()
+    assert not any(r["category"] == "cpu_memory" for r in single_metrics)
+    assert "GPU BabelStream Triad (vs. L0 spec BW)" in single_html
+    assert "CPU STREAM Triad (vs. L0 spec BW)" not in single_html
+    assert 'CPU STREAM Triad</div><div class="kpi-value">n/a</div>' in single_html
+    assert "STREAM Triad</td><td>1228.8 GB/s</td><td>n/a</td><td>n/a</td>" in single_html
+    single_md = (single_dir / "summary.md").read_text(encoding="utf-8")
+    assert "| System STREAM Triad | 1228.8 GB/s | **n/a** |" in single_md
+    assert "Memory Hierarchy Pointer-Chasing Latency Ladder" in single_html
+    assert "Requires >= 2 GPUs" not in single_html
+    assert 'class="pill mfu"' not in single_html  # No row matches the FSDP2 waterfall.
+
+    # Verify Parquet tables read cleanly via PyArrow
+    metrics_tbl = pq.read_table(run_dir / "metrics.parquet")
+    telem_tbl = pq.read_table(run_dir / "telemetry.parquet")
+    assert metrics_tbl.num_rows >= 8
+    assert telem_tbl.num_rows == 6
+
+
+def test_batch_search_preserves_presets_and_reports_observed_results(tmp_path: Path) -> None:
+    cfg = load_benchmark_config(suite="quick", output_dir=tmp_path / "runs")
+    runners = _make_dp8_stage_runners(tmp_path, with_warning=False)
+    assert runners.run_l0_probe is not None and runners.run_l4_llmbench is not None
+    l0, _ = runners.run_l0_probe(cfg)
+    l4, _ = runners.run_l4_llmbench(cfg, load_model_spec(), l0, None)
+    assert runners.run_gpu_microbench is not None
+    gpu = runners.run_gpu_microbench(cfg, l0)
+    assert gpu is not None
+    gpu.mamf_sweeps["nvfp4"] = GemmSweep(
+        samples=[
+            GemmSample(shape=(16384, 8192, 8192), timing=_sample_timing(3.0), sm_clock_mhz=2577)
+        ],
+        fixed_nk=(8192, 8192),
+        target_m=4096,
+        stop_reason="size_limit",
+    )
+    runners.run_gpu_microbench = lambda *_: gpu
+    l4.train_rows = l4.train_rows[:1]
+    l4.train_rows[0].batch_search = BatchSearch(
+        target_batch=None, tested_batches=[16], stop_reason="missing_baseline"
+    )
+    prefill, decode = l4.infer_rows
+    for row, batch in ((prefill, 2), (decode, 384)):
+        row.world_size = row.dp_replicas = 1
+        row.tokens_per_sec_node = row.tokens_per_sec_per_gpu
+        extra = row.model_copy()
+        extra.batch_size = batch
+        extra.adaptive = True
+        extra.tokens_per_sec_node = extra.tokens_per_sec_per_gpu = row.tokens_per_sec_node * 1.2
+        extra.batch_search = BatchSearch(
+            target_batch=batch * 2,
+            tested_batches=[row.batch_size, batch],
+            stop_reason="memory_limit",
+        )
+        if extra.phase == "prefill":
+            extra.ttft_p50_ms = 37.23
+        l4.infer_rows.append(extra)
+    runners.run_l4_llmbench = lambda *_: (l4, [])
+    prediction = PredictedWorkloadPoint(
+        workload_type="prefill",
+        dtype=prefill.dtype,
+        key=inference_key("prefill", 1, 8192, prefill.kv_dtype),
+        l1_floor_ms=10,
+        predicted_ms=17.872,
+        dominant_bound="compute",
+    )
+    l3 = L3RooflineResult(predictions=[prediction])
+    assert l3.match_inference(prefill) is prediction
+    for change in (
+        {"adaptive": True},
+        {"cuda_graph_enabled": True},
+        {"logits_to_keep": 4},
+        {"gen_tokens": 2},
+        {"dtype": "fp32"},
+        {"kv_dtype": "fp32"},
+        {"batch_size": 2},
+        {"seq_or_context_len": 2048},
+        {"world_size": 8},
+    ):
+        assert l3.match_inference(prefill.model_copy(update=change)) is None
+    runners.run_l3_roofline = lambda *_: (l3, [])
+    bundle, run_dir = execute_benchmark_run(cfg, json_mode=True, runners=runners)
+
+    for name in ("summary.md", "report.html"):
+        text = (run_dir / name).read_text(encoding="utf-8")
+        assert "fixed N,K" in text and "16384 × 8192 × 8192" in text
+        assert text.count("17.87 ms / +20.0%") == 1
+        assert "364.0" in text and "2577" in text and "size_limit" in text
+        assert "fixed · stop: missing_baseline; est. target B=n/a; tested B=16" in text
+        assert "adaptive · stop: memory_limit; est. target B=768; tested B=256,384" in text
+    terminal = render_run_dashboard(bundle)
+    assert "missing_baseline" in terminal and "memory_limit" in terminal
+    assert "adaptive" in terminal and "256,384" in terminal
+
+    raw = (run_dir / "agent_digest.json").read_bytes()
+    assert len(raw) < MAX_AGENT_DIGEST_BYTES
+    kpis = json.loads(raw)["headline_kpis"]
+    assert kpis["qwen3_train_peak"]["adaptive"] is False
+    infer = kpis["qwen3_infer"]
+    assert infer["prefill_ttft_ms"] == prefill.ttft_p50_ms and not infer["prefill_adaptive"]
+    assert infer["decode_batch_size"] == 384 and infer["decode_adaptive"]
+    assert infer["decode_peak_scope"] == "best_observed"
+    metrics = pq.read_table(run_dir / "metrics.parquet").to_pylist()
+    assert [r["adaptive"] for r in metrics if r["category"] == "infer_decode"] == [False, True]
+    fixed, adaptive = [r for r in metrics if r["category"] == "infer_prefill"]
+    assert fixed["predicted_ms"] == prediction.predicted_ms
+    assert fixed["prediction_error_pct"] == pytest.approx(20.0)
+    assert fixed["kv_dtype"] == prefill.kv_dtype
+    assert adaptive["predicted_ms"] is adaptive["prediction_error_pct"] is None
+
+
+def test_training_export_without_measured_ceilings(tmp_path: Path) -> None:
+    cfg = load_benchmark_config(
+        suite="quick",
+        output_dir=tmp_path / "runs",
+        dot_overrides=("stages.l1_micro.enabled=false", "stages.l2_opbench.enabled=false"),
+    )
+    runners = _make_dp8_stage_runners(tmp_path, with_warning=False)
+    row = TrainRow(
+        dtype="bf16",
+        parallel_mode="ddp",
+        world_size=8,
+        micro_batch_size=1,
+        seq_len=4096,
+        tokens_per_step_per_gpu=4096,
+        global_tokens_per_step=32768,
+        flops_per_step_per_gpu=45e12,
+        timing=_sample_timing(40.0),
+        time_per_micro_step_ms=40.0,
+        tokens_per_sec_per_gpu=102400.0,
+        tokens_per_sec_node=819200.0,
+        achieved_tflops_per_gpu=1125.0,
+        spec_mfu_pct=50.0,
+    )
+    runners.run_l4_llmbench = lambda *_: (L4LLMResult(train_rows=[row]), [])
+    runners.run_l3_roofline = lambda *_: (L3RooflineResult(), [])
+    bundle, run_dir = execute_benchmark_run(cfg, json_mode=True, runners=runners)
+
+    assert bundle.l1 is None
+    digest = json.loads((run_dir / "agent_digest.json").read_bytes())
+    peak = digest["headline_kpis"]["qwen3_train_peak"]
+    assert peak["emp_mfu_pct"] is None and peak["weak_scale_pct"] is None
+    metrics = pq.read_table(run_dir / "metrics.parquet").to_pylist()
+    assert len(metrics) == 1 and metrics[0]["efficiency_pct"] is None
+    assert metrics[0]["throughput"] == row.tokens_per_sec_node
+    md = (run_dir / "summary.md").read_text(encoding="utf-8")
+    assert "| **n/a** | 50.0% | **n/a** | n/a |" in md
+    assert "Empirical Ridge" not in md
+    assert "n/a (50.0%)" in render_run_dashboard(bundle)
+    html = (run_dir / "report.html").read_text(encoding="utf-8")
+    assert "Emp-MFU n/a" in html
+    assert "Training Throughput by Regime" in html
+    assert "No Ridge Points" in html
+    assert "No step-time breakdown is available." in html
+    assert '<div class="kpi-sub">No GPU</div>' not in html
+
+
+def test_agent_digest_size_cap_under_anomaly_flood(tmp_path: Path) -> None:
+    mount_dir = tmp_path / "m"
+    mount_dir.mkdir()
+    cfg = load_benchmark_config(suite="quick", output_dir=tmp_path / "runs")
+    bundle, _ = execute_benchmark_run(
+        cfg,
+        json_mode=True,
+        runners=_make_dp8_stage_runners(mount_dir, with_warning=False),
+    )
+    many_anomalies = [
+        Anomaly(
+            code=f"WARN_{i:02d}",
+            severity="warning",
+            target=f"/mnt/filesystem_target_{i}",
+            detail="Very long diagnostic detail string " * 6,
+            remediation="Very long actionable remediation text " * 6,
+        )
+        for i in range(30)
+    ]
+    flooded_digest = make_agent_digest(
+        run_id="flood_test",
+        status="completed_with_warnings",
+        exit_code=2,
+        duration_seconds=3.2,
+        scratch_cleaned=True,
+        residual_scratch_bytes=0,
+        l0=bundle.l0,
+        l1=bundle.l1,
+        l2=bundle.l2,
+        l3=bundle.l3,
+        l4=bundle.l4,
+        anomalies=many_anomalies,
+    )
+    flooded_bundle = bundle.model_copy(
+        update={
+            "manifest": RunManifest(
+                run_id="flood_test",
+                created_at_utc="2026-12-13T00:00:00Z",
+                config_sha256="a" * 64,
+                resolved_config={},
+                fingerprint=bundle.l0.fingerprint,
+            ),
+            "anomalies": many_anomalies,
+            "digest": flooded_digest,
+        }
+    )
+    flooded_dir = export_run_bundle(flooded_bundle, tmp_path / "runs")
+    assert len((flooded_dir / "agent_digest.json").read_bytes()) < MAX_AGENT_DIGEST_BYTES
+    # Full results.json still retains all 30 anomalies!
+    reloaded = load_run_bundle(flooded_dir)
+    assert len(reloaded.anomalies) == 30
+
+
+def test_compare_runs_env_drift_and_reference_catalog(tmp_path: Path) -> None:
+    mount_dir = tmp_path / "m"
+    mount_dir.mkdir()
+    out_dir = tmp_path / "runs"
+    cfg = load_benchmark_config(suite="quick", output_dir=out_dir, run_name="run_a")
+    bundle_a, dir_a = execute_benchmark_run(
+        cfg, json_mode=True, runners=_make_dp8_stage_runners(mount_dir)
+    )
+
+    # Build a second run bundle with powersave governor drift and lower STREAM BW
+    l0_b = bundle_a.l0.model_copy(
+        update={
+            "fingerprint": bundle_a.l0.fingerprint.model_copy(update={"cpu_governor": "powersave"}),
+        }
+    )
+    assert bundle_a.l1 is not None
+    l1_b = bundle_a.l1.model_copy(
+        update={"cpu": bundle_a.l1.cpu.model_copy(update={"stream_triad_gbps": 810.0})}
+    )
+    bundle_b = bundle_a.model_copy(
+        update={
+            "manifest": bundle_a.manifest.model_copy(update={"run_id": "run_b_powersave"}),
+            "l0": l0_b,
+            "l1": l1_b,
+        }
+    )
+    dir_b = export_run_bundle(bundle_b, out_dir)
+
+    comp = compare_runs(load_run_bundle(dir_a), load_run_bundle(dir_b))
+    assert bundle_b.l4 is not None
+    other_path = bundle_b.model_copy(deep=True)
+    assert other_path.l4 is not None
+    for train_row in other_path.l4.train_rows:
+        train_row.checkpointed = not train_row.checkpointed
+    for infer_row in other_path.l4.infer_rows:
+        infer_row.adaptive = True
+    assert any(m.metric.startswith("L4 Train") for m in comp.metrics)
+    assert not any(m.metric.startswith("L4 ") for m in compare_runs(bundle_a, other_path).metrics)
+    assert comp.has_env_drift is True
+    assert any(d.field == "cpu_governor" for d in comp.env_drifts)
+    assert any("STREAM Triad" in m.metric for m in comp.metrics)
+    rendered = render_comparison_terminal(comp)
+    assert "cpu_governor" in rendered
+
+    ref_b300 = load_reference_card("nvidia_b300_sxm")
+    ref_comp = compare_run_to_reference(bundle_a, ref_b300)
+    assert ref_comp.mode == "run_vs_ref"
+    mamf_row = next(m for m in ref_comp.metrics if "BF16 MAMF" in m.metric)
+    assert pytest.approx(mamf_row.ratio_a_over_b, rel=1e-3) == 1935.0 / 2250.0
+
+
+def test_typer_cli_commands_and_exit_codes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    runner = CliRunner()
+    mount_dir = tmp_path / "m"
+    mount_dir.mkdir()
+    out_dir = tmp_path / "runs"
+
+    # 1. doctor & version
+    res_ver = runner.invoke(cli_main.app, ["--version"])
+    assert res_ver.exit_code == 0
+    assert "bench 0.1.0" in res_ver.stdout
+
+    res_doc = runner.invoke(cli_main.app, ["doctor", "--json"])
+    assert res_doc.exit_code == 0
+    doc_json = json.loads(res_doc.stdout)
+    assert doc_json["ready"] is True
+
+    # 2. Healthy run -> exit code 0
+    monkeypatch.setattr(
+        cli_main,
+        "_TEST_STAGE_RUNNERS",
+        _make_dp8_stage_runners(mount_dir, with_warning=False),
+    )
+    res_probe_ok = runner.invoke(cli_main.app, ["probe", "--json"])
+    assert res_probe_ok.exit_code == int(ExitCode.HEALTHY)
+    probe_data = json.loads(res_probe_ok.stdout)
+    assert probe_data["l0"]["backend"] == "cuda"
+    probe_txt = render_probe_summary(
+        load_run_bundle(
+            export_run_bundle(
+                execute_benchmark_run(
+                    load_benchmark_config(
+                        suite="quick", output_dir=out_dir, run_name="probe_check"
+                    ),
+                    json_mode=True,
+                    runners=cli_main._TEST_STAGE_RUNNERS,
+                )[0],
+                out_dir,
+            )
+        ).l0
+    )
+    assert "gpu-node-07" in probe_txt
+
+    res_run_ok = runner.invoke(
+        cli_main.app,
+        [
+            "run",
+            "--suite",
+            "quick",
+            "--output-dir",
+            str(out_dir),
+            "--run-name",
+            "healthy_node",
+            "--ref",
+            "nvidia_b300_sxm",
+            "--yes",
+            "--json",
+        ],
+    )
+    assert res_run_ok.exit_code == int(ExitCode.HEALTHY)
+    run_ok_json = json.loads(res_run_ok.stdout)
+    assert run_ok_json["scratch_cleaned"] is True
+    assert "reference_comparison" in run_ok_json
+    healthy_dir = Path(run_ok_json["run_dir"])
+
+    # 3. Warning run -> exit code 2
+    monkeypatch.setattr(
+        cli_main,
+        "_TEST_STAGE_RUNNERS",
+        _make_dp8_stage_runners(mount_dir, with_warning=True),
+    )
+    res_run_warn = runner.invoke(
+        cli_main.app,
+        [
+            "run",
+            "--suite",
+            "quick",
+            "--output-dir",
+            str(out_dir),
+            "--run-name",
+            "warn_node",
+            "--yes",
+            "--json",
+        ],
+    )
+    assert res_run_warn.exit_code == int(ExitCode.COMPLETED_WITH_WARNINGS)
+    warn_dir = Path(json.loads(res_run_warn.stdout)["run_dir"])
+
+    # 4. Bad suite -> exit code 3 (PREFLIGHT_BLOCKED)
+    res_bad = runner.invoke(cli_main.app, ["run", "--suite", "no_such_suite", "--json"])
+    assert res_bad.exit_code == int(ExitCode.PREFLIGHT_BLOCKED)
+
+    # 5. report & compare commands
+    regen_dir = tmp_path / "regen"
+    res_rep = runner.invoke(
+        cli_main.app, ["report", str(healthy_dir), "--out", str(regen_dir), "--json"]
+    )
+    assert res_rep.exit_code == 0
+    assert (regen_dir / "summary.md").is_file()
+    assert (regen_dir / "report.html").is_file()
+
+    res_cmp_ref = runner.invoke(
+        cli_main.app, ["compare", str(healthy_dir), "--ref", "nvidia_b300_sxm", "--json"]
+    )
+    assert res_cmp_ref.exit_code == 0
+
+    res_cmp_runs = runner.invoke(
+        cli_main.app, ["compare", str(healthy_dir), str(warn_dir), "--json"]
+    )
+    assert res_cmp_runs.exit_code == 0

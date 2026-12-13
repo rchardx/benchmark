@@ -1,0 +1,31 @@
+ref_id: amd_mi355x
+display_name: "AMD Instinct MI355X OAM (CDNA 4)"
+device_kind: gpu
+vendor: amd
+arch: gfx950
+sm_or_cu_count: 256
+physical_sm_or_cu_count: 256
+llc_cache_mb: 256.0
+memory_capacity_gb: 288.0
+memory_bw_gbps: 8000.0
+scale_up_interconnect_type: infinity_fabric_xgmi
+scale_up_unidir_bw_gbps: 504.0
+scale_up_bidir_bw_gbps: 1008.0
+pcie_max_gen: 5
+pcie_max_width: 16
+tdp_watts: 1400.0
+dense_tflops:
+  fp64: 78.6
+  fp64_matrix: 78.6
+  fp32: 157.3
+  bf16: 2516.6
+  fp16: 2516.6
+  fp8_e4m3: 5033.2
+  mxfp8: 5033.2
+  mxfp6: 10066.3
+  mxfp4: 10066.3
+sparse_2_4_tflops:
+  bf16: 5033.2
+  fp16: 5033.2
+  fp8_e4m3: 10066.4
+notes: "Per-GPU dense specs for Instinct MI355X (8 XCDs x 32 CUs, 256 MB Infinity Cache MALL, 1400W DLC). Optional comparison card only."
