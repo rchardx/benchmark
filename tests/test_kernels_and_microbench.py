@@ -40,6 +40,7 @@ from bench.microbench import (
     run_interconnect_microbench,
     run_stability_microbench,
 )
+from bench.microbench.cpu.suite import _estimate_core_clocks
 from bench.microbench.gpu import suite as gpu_suite
 from bench.microbench.gpu.suite import _measure_sweep, _target_m, gpu_measurement_findings
 from bench.microbench.stability.suite import _DeviceStabilitySensor
@@ -97,6 +98,13 @@ def _make_local_l0_fixture(*, include_gpus: bool = True) -> L0ProbeResult:
         gpus=gpus,
         fingerprint=fp,
     )
+
+
+def test_cpu_clocks_require_separate_load_measurements() -> None:
+    assert _estimate_core_clocks(None, 8, 100) == (None, None)
+    assert _estimate_core_clocks(lambda threads, iters: 0.0, 8, 100) == (None, None)
+    rates = {(1, 100): 4.125, (8, 100): 3.625}
+    assert _estimate_core_clocks(lambda n, iters: rates[n, iters], 8, 100) == (4.125, 3.625)
 
 
 def test_cpu_microbench_suite(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
