@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 import torch
 
-from bench.config import FilesystemBenchConfig, load_benchmark_config
+from bench.config import FilesystemBenchConfig, load_benchmark_config, load_model_spec
 from bench.core import FilesystemMountResult, MountSpec, ScratchManager
 from bench.microbench.storage import run_filesystem_benchmarks
 from bench.microbench.storage.filesystem import _evaluate_storage_anomalies
@@ -21,6 +21,8 @@ from bench.probe import (
     derive_cpu_theoretical_specs,
     derive_gpu_theoretical_specs,
     discover_mounts,
+    get_supported_dtypes_for_gpu,
+    probe_and_resolve,
     run_l0_probe,
 )
 from bench.runners import (
@@ -77,11 +79,17 @@ def test_mock_8gpu_and_cpu_only_topologies_and_isa_derivation() -> None:
     assert l0_8gpu.gpus[0].derived_dense_tflops_spec["nvfp4"] == 13500.0
     assert not any("Single GPU detected" in n for n in l0_8gpu.autoscale_notes)
 
-    l0_cpu, _ = run_l0_probe(cfg, mock_gpus=0)
+    cfg = load_benchmark_config(suite="standard", dot_overrides=["stages.l1_micro.run_gpu=false"])
+    l0_cpu, resolved, _ = probe_and_resolve(cfg, load_model_spec(cfg.model_id), mock_gpus=0)
+    micro = resolved.stages.l1_micro
+    assert not (
+        micro.run_gpu or micro.run_interconnect or micro.run_collectives or micro.stability.enabled
+    )
     assert l0_cpu.backend == "cpu"
     assert l0_cpu.gpus == []
     assert any("No GPU detected" in n for n in l0_cpu.autoscale_notes)
 
+    assert get_supported_dtypes_for_gpu("gfx90a", "amd") == {"fp64", "fp32", "bf16", "fp16"}
     mi_bw, mi_tf = derive_gpu_theoretical_specs(
         vendor="amd",
         name="AMD Instinct MI355X",

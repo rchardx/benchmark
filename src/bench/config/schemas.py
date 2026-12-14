@@ -481,14 +481,18 @@ class BenchmarkConfig(StrictModel):
 
         # 2. GPU / Multi-GPU stage adjustments
         if gpu_count == 0:
-            if data["stages"]["l1_micro"]["run_gpu"]:
-                data["stages"]["l1_micro"]["run_gpu"] = False
-                data["stages"]["l1_micro"]["run_interconnect"] = False
-                data["stages"]["l1_micro"]["run_collectives"] = False
-                data["stages"]["l1_micro"]["stability"]["enabled"] = False
+            micro = data["stages"]["l1_micro"]
+            if (
+                micro["run_gpu"]
+                or micro["run_interconnect"]
+                or micro["run_collectives"]
+                or micro["stability"]["enabled"]
+            ):
                 notes.append(
-                    "No GPU detected: disabled GPU/Interconnect/Collective L1 probes (running CPU + FS + CPU-LLM)."
+                    "No GPU detected: disabled GPU, interconnect, collective and stability probes."
                 )
+            micro["run_gpu"] = micro["run_interconnect"] = micro["run_collectives"] = False
+            micro["stability"]["enabled"] = False
             data["stages"]["l4_llm"]["use_cuda_graphs"] = False
             data["stages"]["l4_llm"]["dp_modes"] = ("single_gpu",)
             data["stages"]["l2_opbench"]["run_comm_overlap"] = False

@@ -355,7 +355,9 @@ def _compute_pin_bw_gbps(
 
 
 def _normalize_arch_key(arch_code: str, vendor: str) -> str:
-    code = arch_code.lower().rstrip("a")
+    code = arch_code.lower()
+    if vendor == "nvidia":
+        code = code.removesuffix("a")
     if code in _ARCH_DENSE_FLOPS_PER_CLK_PER_UNIT:
         return code
     if code.startswith("sm_10"):
@@ -369,8 +371,6 @@ def _normalize_arch_key(arch_code: str, vendor: str) -> str:
     if code.startswith("gfx95"):
         return "gfx950"
     if code.startswith("gfx94"):
-        return "gfx942"
-    if vendor == "amd":
         return "gfx942"
     return code
 

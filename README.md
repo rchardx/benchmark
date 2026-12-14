@@ -180,6 +180,9 @@ BENCH_SUITE=micro-only BENCH_WORKLOAD__STATS__TARGET_CV_PCT=0.75 \
 ```
 
 L0 discovery always runs. Select visible GPUs before starting the process.
+Both `bench probe` and `bench run` use the dtypes shared by all visible GPUs
+and the smallest free VRAM budget among them.
+
 Use `execution.inject_comm_env` for environment variables passed to local
 distributed workers and collective tools. In Python, use
 `load_benchmark_config()` to resolve configuration sources.
@@ -210,6 +213,10 @@ Each mount gets a private scratch directory that is removed after its test.
 | `metrics.parquet` | Columnar operator, collective, and LLM timing records (`pyarrow`) |
 | `telemetry.parquet` | Background clock, power, utilization, and temperature time-series (`pyarrow`) |
 | `events.jsonl` | Structured stage execution timeline and cleanup audit log |
+
+Enabled measurements run in order from L1 to L2 to L4. L3 runs once after
+measurement. Its `L3_roofline` events record the phase as `prediction` when L4
+is disabled or `closed_loop` when comparing predictions with L4 measurements.
 
 In `results.json`, `l2.ops[].shape` holds named positive dimensions. For example,
 `{"M": 4096, "K": 2048, "N": 12288}` describes a GEMM. Reports derive their

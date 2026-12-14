@@ -23,7 +23,8 @@ from bench.config import (
     load_reference_card,
 )
 from bench.core.models import ExitCode
-from bench.core.orchestrator import StageRunners, execute_benchmark_run
+from bench.core.orchestrator import execute_benchmark_run
+from bench.probe import run_l0_probe
 from bench.reporting import (
     compare_run_to_reference,
     compare_runs,
@@ -42,9 +43,6 @@ app = typer.Typer(
     no_args_is_help=True,
     add_completion=False,
 )
-
-# Optional test hook allowing CLI unit tests to inject mock stage runners without monkeypatching globals.
-_TEST_STAGE_RUNNERS: StageRunners | None = None
 
 
 def _parse_mounts_arg(fs_mounts: str | None) -> tuple[str, ...] | Literal["auto"] | None:
@@ -117,12 +115,7 @@ def probe_cmd(
         raise typer.Exit(int(ExitCode.PREFLIGHT_BLOCKED)) from exc
 
     try:
-        if _TEST_STAGE_RUNNERS is not None and _TEST_STAGE_RUNNERS.run_l0_probe is not None:
-            l0, anomalies = _TEST_STAGE_RUNNERS.run_l0_probe(cfg)
-        else:
-            from bench.probe import run_l0_probe
-
-            l0, anomalies = run_l0_probe(cfg)
+        l0, anomalies = run_l0_probe(cfg)
     except Exception as exc:
         if json_mode:
             typer.echo(
@@ -287,7 +280,6 @@ def run_cmd(
             cfg,
             console=None if json_mode else out_console,
             json_mode=json_mode,
-            runners=_TEST_STAGE_RUNNERS,
         )
     except Exception as exc:
         if json_mode:

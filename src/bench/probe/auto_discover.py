@@ -14,7 +14,7 @@ from typing import Any, Literal
 import cpuinfo
 import psutil
 
-from bench.config import BenchmarkConfig, load_model_spec
+from bench.config import BenchmarkConfig, ModelSpec, load_model_spec
 from bench.core.models import (
     Anomaly,
     BackendName,
@@ -577,7 +577,7 @@ def _discover_rocm_gpus(torch_mod: Any) -> tuple[list[GpuSpec], str | None]:
 
         name = props.name if props is not None else f"AMD Instinct GPU {idx}"
         gcn_arch = str(getattr(props, "gcnArchName", "") or "").split(":")[0] if props else ""
-        arch_code = gcn_arch or "gfx942"
+        arch_code = gcn_arch or "unknown"
         cu_count = int(props.multi_processor_count) if props is not None else 0
         llc_bytes = int(getattr(props, "L2_cache_size", 0) or 0) if props is not None else 0
         if "mi355" in name.lower() or "mi350" in name.lower() or "mi300" in name.lower():
@@ -930,12 +930,12 @@ def _evaluate_l0_anomalies(
     return anomalies
 
 
-def run_l0_probe(
+def _discover_hardware(
     cfg: BenchmarkConfig,
     *,
     mock_gpus: int | None = None,
 ) -> tuple[L0ProbeResult, list[Anomaly]]:
-    """Execute complete hardware-agnostic L0 discovery, environment fingerprinting, and autoscaling preview."""
+    """Collect hardware and environment data before resolving the workload."""
     cfg.enforce_offline_env()
     cpu = discover_cpu()
     backend, gpus, driver_ver = discover_gpus(mock_gpus=mock_gpus)
@@ -951,17 +951,6 @@ def run_l0_probe(
         gpu_driver_version=driver_ver,
     )
 
-    supported_dtypes = get_supported_dtypes_for_hardware(backend, gpus, cpu)
-    min_free_vram = min((g.vram_free_bytes for g in gpus), default=None)
-    model_spec = load_model_spec(cfg.model_id)
-    _, autoscale_notes = cfg.autoscale_for_hardware(
-        free_vram_bytes=min_free_vram,
-        free_ram_bytes=cpu.free_ram_bytes,
-        gpu_count=len(gpus),
-        model_spec=model_spec,
-        supported_dtypes=supported_dtypes,
-    )
-
     anomalies = _evaluate_l0_anomalies(cpu, gpus, nics, fingerprint)
     result = L0ProbeResult(
         timestamp_utc=datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -971,6 +960,28 @@ def run_l0_probe(
         mounts=mounts,
         nics=nics,
         fingerprint=fingerprint,
-        autoscale_notes=autoscale_notes,
     )
     return result, anomalies
+
+
+def probe_and_resolve(
+    cfg: BenchmarkConfig, model_spec: ModelSpec, *, mock_gpus: int | None = None
+) -> tuple[L0ProbeResult, BenchmarkConfig, list[Anomaly]]:
+    """Resolve the workload once using the same L0 snapshot for preview and execution."""
+    l0, anomalies = _discover_hardware(cfg, mock_gpus=mock_gpus)
+    resolved, l0.autoscale_notes = cfg.autoscale_for_hardware(
+        free_vram_bytes=min((gpu.vram_free_bytes for gpu in l0.gpus), default=None),
+        free_ram_bytes=l0.cpu.free_ram_bytes,
+        gpu_count=len(l0.gpus),
+        model_spec=model_spec,
+        supported_dtypes=get_supported_dtypes_for_hardware(l0.backend, l0.gpus, l0.cpu),
+    )
+    return l0, resolved, anomalies
+
+
+def run_l0_probe(
+    cfg: BenchmarkConfig, *, mock_gpus: int | None = None
+) -> tuple[L0ProbeResult, list[Anomaly]]:
+    """Preview the hardware and any workload adjustments without running benchmarks."""
+    l0, _, anomalies = probe_and_resolve(cfg, load_model_spec(cfg.model_id), mock_gpus=mock_gpus)
+    return l0, anomalies
