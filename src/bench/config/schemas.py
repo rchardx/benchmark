@@ -128,6 +128,19 @@ class ModelSpec(StrictModel):
         return self.total_params - self.embedding_params
 
     @property
+    def training_gemms(self) -> dict[str, tuple[int, int]]:
+        """Fixed (K, N) dimensions for fused decoder projections and the output head."""
+        a = self.arch
+        q, kv = a.head_dim * a.num_attention_heads, a.head_dim * a.num_key_value_heads
+        return {
+            "qkv_proj": (a.hidden_size, q + 2 * kv),
+            "attn_out": (q, a.hidden_size),
+            "mlp_gate_up": (a.hidden_size, 2 * a.intermediate_size),
+            "mlp_down": (a.intermediate_size, a.hidden_size),
+            "lm_head": (a.hidden_size, a.vocab_size),
+        }
+
+    @property
     def inference_projections(self) -> tuple[tuple[str, int, int, int], ...]:
         """Unfused Qwen projection families: name, K, N, calls per layer."""
         a = self.arch
