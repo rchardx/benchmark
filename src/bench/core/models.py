@@ -538,6 +538,13 @@ class OpBenchRow(ResultModel):
     backend_kernel: str | None = None
 
     @property
+    def throughput(self) -> tuple[float, Literal["TFLOPS", "GB/s"]]:
+        """Primary rate for operator tables and columnar exports."""
+        if self.category in {"gemm", "attention", "loss"} or self.arithmetic_intensity >= 16.0:
+            return self.achieved_tflops, "TFLOPS"
+        return self.achieved_gbps, "GB/s"
+
+    @property
     def shape_desc(self) -> str:
         return ",".join(f"{key}={value}" for key, value in self.shape.model_dump().items())
 

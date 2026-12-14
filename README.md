@@ -218,6 +218,16 @@ Enabled measurements run in order from L1 to L2 to L4. L3 runs once after
 measurement. Its `L3_roofline` events record the phase as `prediction` when L4
 is disabled or `closed_loop` when comparing predictions with L4 measurements.
 
+Tables show unavailable rates as `n/a`. When a filesystem only supports
+buffered reads, `metrics.parquet` keeps the cold-read row with null throughput.
+Efficiency requires a measurement and a positive baseline. Reports treat
+zero CPU STREAM Triad bandwidth as missing for compatibility with older runs
+that recorded zero when the CPU benchmark was disabled.
+
+L2 tables and Parquet report TFLOPS for GEMM, attention, loss and other
+operators with arithmetic intensity of at least 16 FLOP/byte. Other rows
+use GB/s. Both rates remain available in `results.json`.
+
 The HTML cards and agent digest select training and decode rows by the
 highest observed **node** throughput. Decode TPOT comes from that same row.
 Prefill TTFT uses the longest fixed sequence, then the largest fixed batch

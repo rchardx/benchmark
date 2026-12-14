@@ -69,6 +69,8 @@ from bench.reporting import (
     render_probe_summary,
     render_run_dashboard,
 )
+from bench.reporting.html_report import build_filesystem_figure
+from bench.reporting.metrics import percent_of_peak
 
 
 def _sample_timing(p50: float) -> TimingSummary:
@@ -270,16 +272,10 @@ def _mock_dp8(
             FilesystemMountResult(
                 mountpoint=mounts[0].mountpoint,
                 fstype="xfs",
-                engine="native_odirect",
+                engine="native_buffered",
                 scratch_bytes_tested=256 * 1024**2,
-                seq_read_4m_cold_gbps=12.40,
                 seq_read_4m_warm_gbps=46.80,
-                warm_over_cold_read_ratio=3.77,
-                seq_write_4m_odirect_gbps=9.85,
                 seq_write_4m_buffered_fsync_gbps=9.60,
-                rand_read_4k_cold_iops=842_000.0,
-                rand_read_4k_cold_p50_us=42.0,
-                rand_read_4k_cold_p99_us=118.0,
                 meta_create_files_per_s=38_400.0,
                 meta_stat_files_per_s=92_000.0,
                 meta_read_files_per_s=64_000.0,
@@ -297,7 +293,6 @@ def _mock_dp8(
                 seq_write_4m_buffered_fsync_gbps=0.58,
                 rand_read_4k_cold_iops=14_200.0,
                 rand_read_4k_cold_p50_us=920.0,
-                rand_read_4k_cold_p99_us=4800.0,
                 meta_create_files_per_s=420.0,
                 meta_stat_files_per_s=1100.0,
                 meta_read_files_per_s=780.0,
@@ -600,14 +595,10 @@ def test_orchestrator_full_export_and_offline_html_parquet(
 
     # Verify summary.md & Rich terminal dashboard contain DP8, Cold-vs-Warm FS, and Waterfall
     md_text = (run_dir / "summary.md").read_text(encoding="utf-8")
-    assert "DP8 DDP" in md_text
-    assert "DP8 FSDP2" in md_text
-    assert "1716.7 TFLOPS" in md_text
-    assert "6720.0 GB/s" in md_text
+    assert "DP8 DDP" in md_text and "DP8 FSDP2" in md_text
+    assert "p99 n/a" in md_text
     assert "32.5x" in md_text
     assert "STORAGE_CACHE_ILLUSION" in md_text
-    assert "Loss Waterfall" not in md_text
-    assert "Where Does Training Step Time Go?" in md_text
     # Enforce English-only (zero CJK characters in generated Markdown)
     assert not re.search(r"[\u4e00-\u9fff]", md_text)
 
@@ -616,7 +607,7 @@ def test_orchestrator_full_export_and_offline_html_parquet(
     assert "2. Filesystem Speed Matrix" in term_text
     assert "3A. Qwen3-1.7B Single-GPU vs. DP=N Training" in term_text
     assert "4. Step-Time Breakdown (L0 -> L4)" in term_text
-    assert "Loss Waterfall" not in term_text
+    assert "Loss Waterfall" not in term_text and "self-base" not in term_text
 
     # Verify report.html is 100% offline and covers all 5 first-class UX requirements
     html_text = (run_dir / "report.html").read_text(encoding="utf-8")
@@ -624,8 +615,6 @@ def test_orchestrator_full_export_and_offline_html_parquet(
     assert '<script src="http' not in html_text.lower()
     assert '<link href="http' not in html_text.lower()
     assert "markers+text" not in html_text
-    assert "Loss Waterfall" not in html_text
-    assert "Where Does Training Step Time Go?" in html_text
     # The 498 ms FSDP2 step has two 249 ms micro-steps; the closest micro-step is DDP.
     assert '<div class="pill-v">79.8%</div>' in html_text
     cards = html_text.split('<div class="kpi-grid">')[1].split("<nav>")[0]
@@ -662,8 +651,19 @@ def test_orchestrator_full_export_and_offline_html_parquet(
     assert "GPU memory temp" in html_text and "256MB_VRAM" in html_text
 
     assert bundle.l2 is not None and load_run_bundle(run_dir).l2 == bundle.l2
-    timing = bundle.l2.ops[0].timing
+    gemm, activation, norm = bundle.l2.ops
+    timing = gemm.timing
+    # GEMM always reports compute; other operators switch at 16 FLOP/byte.
+    for op, intensity, expected in (
+        (gemm, 1.0, (1812.0, "TFLOPS")),
+        (activation, 16.0, (1716.7, "TFLOPS")),
+        (norm, 15.99, (6720.0, "GB/s")),
+    ):
+        assert op.model_copy(update={"arithmetic_intensity": intensity}).throughput == expected
     for report in (md_text, html_text):
+        assert "Where Does Training Step Time Go?" in report and "Loss Waterfall" not in report
+        assert "1716.70 TFLOPS" in report and "6720.0 GB/s" in report
+        assert "7613.00 us (nccl-tests)" in report
         assert "p50 / p99 / max (µs)" in report and "Samples / timed ms" in report
         assert (
             f"{timing.p50_ms * 1000:,.2f} / {timing.p99_ms * 1000:,.2f} / {timing.max_ms * 1000:,.2f}"
@@ -702,6 +702,11 @@ def test_orchestrator_full_export_and_offline_html_parquet(
     single.l4 = bundle.l4.model_copy(update={"train_rows": [train]})
     single.l1 = bundle.l1.model_copy()
     single.l1.cpu = CpuMicroResult(stream_triad_gbps=0.0)
+    buffered, direct = bundle.l1.filesystems
+    single.l1.filesystems = [
+        buffered,
+        direct.model_copy(update={"seq_read_4m_cold_gbps": 0.0, "warm_over_cold_read_ratio": None}),
+    ]
     single.l1.collectives = None
     single.l1.interconnect = InterconnectP2PResult(
         host_to_device_pinned_gbps=55, device_to_host_pinned_gbps=54
@@ -725,28 +730,46 @@ def test_orchestrator_full_export_and_offline_html_parquet(
     assert "Cross-Stage Hardware Efficiency (% of Ceiling)" in single_html
     single_metrics = pq.read_table(single_dir / "metrics.parquet").to_pylist()
     assert not any(r["category"] == "cpu_memory" for r in single_metrics)
+    cold_rates = [
+        r["throughput"] for r in single_metrics if r["category"] == "filesystem_cold_read"
+    ]
+    assert cold_rates == [None, 0.0]
+    figure = build_filesystem_figure(single)
+    assert figure is not None
+    cold_trace = next(t for t in figure.data if t.name == "Seq read 4M cold (O_DIRECT)")
+    assert list(cold_trace.y) == cold_rates
+    assert list(cold_trace.text) == ["n/a", "0.00"]
+    assert "native_buffered</td><td>n/a</td>" in single_html
+    assert "native_odirect</td><td>0.00 GB/s</td>" in single_html
     assert "GPU BabelStream Triad (vs. L0 spec BW)" in single_html
     assert "CPU STREAM Triad (vs. L0 spec BW)" not in single_html
     assert 'CPU STREAM Triad</div><div class="kpi-value">n/a</div>' in single_html
     assert "STREAM Triad</td><td>1228.8 GB/s</td><td>n/a</td><td>n/a</td>" in single_html
     single_md = (single_dir / "summary.md").read_text(encoding="utf-8")
     assert "| System STREAM Triad | 1228.8 GB/s | **n/a** |" in single_md
+    assert "| `xfs` | **n/a** |" in single_md
+    assert "| `nfs4` | **0.00 GB/s** |" in single_md
     assert "Memory Hierarchy Pointer-Chasing Latency Ladder" in single_html
     assert "Requires >= 2 GPUs" not in single_html
     assert 'class="pill mfu"' not in single_html  # No row matches the FSDP2 waterfall.
 
     # Verify Parquet tables read cleanly via PyArrow
-    metrics_tbl = pq.read_table(run_dir / "metrics.parquet")
+    metrics = pq.read_table(run_dir / "metrics.parquet").to_pylist()
     telem_tbl = pq.read_table(run_dir / "telemetry.parquet")
-    assert "7613.00 us (nccl-tests)" in md_text and "7613.00 us (nccl-tests)" in html_text
     times = {
         r["name"]: (r["p50_ms"], r["tool_time_ms"])
-        for r in metrics_tbl.to_pylist()
+        for r in metrics
         if r["category"] == "collective"
     }
     assert times["AllReduce_3441150000"] == (None, 7.613)
     assert times["AllReduce_26214400"] == (pytest.approx(0.07123), None)
-    assert metrics_tbl.num_rows >= 8
+    cold = {r["name"]: r["throughput"] for r in metrics if r["category"] == "filesystem_cold_read"}
+    assert cold == {str(mount_dir): None, "/mnt/shared_nfs": 1.18}
+    assert [(r["throughput"], r["unit"]) for r in metrics if r["stage"] == "L2"] == [
+        (1812.0, "TFLOPS"),
+        (1716.7, "TFLOPS"),
+        (6720.0, "GB/s"),
+    ]
     assert telem_tbl["stage"].to_pylist() == [
         "L1_micro",
         "L1_filesystem",
@@ -755,6 +778,13 @@ def test_orchestrator_full_export_and_offline_html_parquet(
         "L4_llmbench",
         "L3_roofline",
     ]
+
+
+def test_efficiency_requires_a_positive_ceiling_but_allows_zero_measurements() -> None:
+    assert percent_of_peak(None, 100) is None
+    assert percent_of_peak(0, 100) == 0
+    assert percent_of_peak(10, 0) is None
+    assert percent_of_peak(10, None) is None
 
 
 def test_batch_search_preserves_presets_and_reports_observed_results(
