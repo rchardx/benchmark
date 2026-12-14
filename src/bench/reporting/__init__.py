@@ -16,7 +16,6 @@ from bench.reporting.exporter import (
     build_discovered_hardware_summary,
     build_headline_kpis,
     export_run_bundle,
-    make_agent_digest,
 )
 from bench.reporting.html_report import generate_html_report
 from bench.reporting.markdown_report import generate_markdown_report
@@ -35,7 +34,6 @@ __all__ = [
     "generate_html_report",
     "generate_markdown_report",
     "load_run_bundle",
-    "make_agent_digest",
     "render_comparison_terminal",
     "render_probe_summary",
     "render_run_dashboard",

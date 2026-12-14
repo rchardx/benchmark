@@ -7,7 +7,15 @@ from enum import IntEnum
 from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 import numpy as np
-from pydantic import AliasChoices, BaseModel, BeforeValidator, ConfigDict, Field, PositiveInt
+from pydantic import (
+    AliasChoices,
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+    Field,
+    PositiveInt,
+    model_validator,
+)
 
 if TYPE_CHECKING:
     from bench.config.schemas import ModelSpec, StatisticalRigorConfig
@@ -600,8 +608,11 @@ class PredictedWorkloadPoint(ResultModel):
         return 100 * (measured_ms - self.predicted_ms) / measured_ms
 
 
+InferencePhase = Literal["prefill", "decode"]
+
+
 def inference_key(
-    phase: Literal["prefill", "decode"],
+    phase: InferencePhase,
     batch: int,
     length: int,
     kv_dtype: str,
@@ -709,7 +720,7 @@ class TrainRow(BatchRow):
 
 class InferRow(BatchRow):
     model_id: str = "qwen3_1_7b"
-    phase: Literal["prefill", "decode"]
+    phase: InferencePhase
     dtype: str
     kv_dtype: str
     world_size: int = 1
@@ -723,21 +734,58 @@ class InferRow(BatchRow):
     cuda_graph_enabled: bool = False
     logits_to_keep: int = 1
     timing: TimingSummary
-    ttft_p50_ms: float | None = None
-    ttft_p99_ms: float | None = None
-    tpot_p50_ms: float | None = None
-    tpot_p99_ms: float | None = None
     tokens_per_sec_per_gpu: float
     tokens_per_sec_per_user: float
     tokens_per_sec_node: float
     empirical_mfu_pct: float | None = None
     empirical_bwu_pct: float | None = None
 
+    @model_validator(mode="before")
+    @classmethod
+    def _read_legacy_timing(cls, data: Any) -> Any:
+        """Older bundles also stored copies of the phase's timing percentiles."""
+        if isinstance(data, dict):
+            legacy = {"ttft_p50_ms", "ttft_p99_ms", "tpot_p50_ms", "tpot_p99_ms"}
+            return {key: value for key, value in data.items() if key not in legacy}
+        return data
+
+    @property
+    def latency_metric(self) -> str:
+        return "TTFT" if self.phase == "prefill" else "TPOT"
+
+    @property
+    def empirical_efficiency(self) -> tuple[str, float | None]:
+        if self.phase == "prefill":
+            return "Emp-MFU", self.empirical_mfu_pct
+        return "Emp-BWU", self.empirical_bwu_pct
+
 
 class L4LLMResult(ResultModel):
     model_id: str = "qwen3_1_7b"
     train_rows: list[TrainRow] = Field(default_factory=list)
     infer_rows: list[InferRow] = Field(default_factory=list)
+
+    @property
+    def best_training(self) -> TrainRow | None:
+        """Best observed node throughput across measured training regimes."""
+        return max(self.train_rows, key=lambda row: row.tokens_per_sec_node, default=None)
+
+    def headline_inference(
+        self, phase: InferencePhase, dtype: str | None = None
+    ) -> InferRow | None:
+        """Select the longest fixed prefill or the highest observed node decode rate."""
+        rows = (
+            row
+            for row in self.infer_rows
+            if row.phase == phase and (dtype is None or row.dtype == dtype)
+        )
+        if phase == "prefill":
+            return max(
+                (row for row in rows if not row.adaptive),
+                key=lambda row: (row.seq_or_context_len, row.batch_size),
+                default=None,
+            )
+        return max(rows, key=lambda row: row.tokens_per_sec_node, default=None)
 
 
 # ============================================================================
@@ -773,8 +821,8 @@ class AgentDigest(ResultModel):
     duration_seconds: float
     scratch_cleaned: bool
     residual_scratch_bytes: int
-    discovered_hardware: dict[str, Any]
-    headline_kpis: dict[str, Any]
+    discovered_hardware: dict[str, Any] = Field(default_factory=dict)
+    headline_kpis: dict[str, Any] = Field(default_factory=dict)
     anomalies: list[Anomaly] = Field(default_factory=list)
     artifacts: dict[str, str] = Field(default_factory=dict)
 

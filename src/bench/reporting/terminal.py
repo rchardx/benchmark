@@ -370,26 +370,15 @@ def render_run_dashboard(
             t3b.add_column("Node Tok/s", justify="right")
             t3b.add_column("Empirical Eff", justify="right")
             for ir in bundle.l4.infer_rows:
-                lat_p50 = ir.ttft_p50_ms if ir.phase == "prefill" else ir.tpot_p50_ms
-                lat_p99 = ir.ttft_p99_ms if ir.phase == "prefill" else ir.tpot_p99_ms
-                lbl_lat = "TTFT" if ir.phase == "prefill" else "TPOT"
-                eff_s = (
-                    f"{ir.empirical_mfu_pct:.1f}% Emp-MFU"
-                    if ir.phase == "prefill" and ir.empirical_mfu_pct is not None
-                    else (
-                        f"{ir.empirical_bwu_pct:.1f}% Emp-BWU"
-                        if ir.empirical_bwu_pct is not None
-                        else "n/a"
-                    )
-                )
+                name, eff = ir.empirical_efficiency
                 graph_tag = " [Graph]" if ir.cuda_graph_enabled else ""
                 t3b.add_row(
                     f"{ir.phase.capitalize()} · {ir.dtype.upper()}{graph_tag}",
                     f"B={ir.batch_size}, S={ir.seq_or_context_len}\n{batch_label(ir)}",
-                    f"{lbl_lat} {lat_p50 or ir.timing.p50_ms:.2f} / {lat_p99 or ir.timing.p99_ms:.2f} ms",
+                    f"{ir.latency_metric} {ir.timing.p50_ms:.2f} / {ir.timing.p99_ms:.2f} ms",
                     f"{ir.tokens_per_sec_per_gpu:,.0f}",
                     f"{ir.tokens_per_sec_node:,.0f}",
-                    eff_s,
+                    _fmt_opt(eff, ".1f", f"% {name}"),
                 )
             renderables.append(t3b)
 

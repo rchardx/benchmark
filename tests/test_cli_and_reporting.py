@@ -474,8 +474,6 @@ def _mock_dp8(
                         kv_cache_gb_per_gpu=0.94,
                         model_weights_gb_per_gpu=3.44,
                         timing=_sample_timing(22.34),
-                        ttft_p50_ms=22.34,
-                        ttft_p99_ms=22.90,
                         tokens_per_sec_per_gpu=366642.0,
                         tokens_per_sec_per_user=366642.0,
                         tokens_per_sec_node=2933136.0,
@@ -494,8 +492,6 @@ def _mock_dp8(
                         model_weights_gb_per_gpu=0.97,
                         cuda_graph_enabled=True,
                         timing=_sample_timing(9.975),
-                        tpot_p50_ms=9.975,
-                        tpot_p99_ms=10.21,
                         tokens_per_sec_per_gpu=25663.0,
                         tokens_per_sec_per_user=100.25,
                         tokens_per_sec_node=205304.3,
@@ -632,7 +628,9 @@ def test_orchestrator_full_export_and_offline_html_parquet(
     assert "Where Does Training Step Time Go?" in html_text
     # The 498 ms FSDP2 step has two 249 ms micro-steps; the closest micro-step is DDP.
     assert '<div class="pill-v">79.8%</div>' in html_text
-    assert html_text.count('class="kpi-card"') == 8
+    cards = html_text.split('<div class="kpi-grid">')[1].split("<nav>")[0]
+    assert cards.count('class="kpi-card"') == 8
+    assert "1,095,691 tok/s (node)" in cards and "DP8 DDP" in cards
     for tab_id in ("tab-summary", "tab-roofline", "tab-steptime", "tab-fabric", "tab-workloads"):
         assert f'id="{tab_id}"' in html_text
     for tbl_id in (
@@ -697,41 +695,24 @@ def test_orchestrator_full_export_and_offline_html_parquet(
         assert f"ms | {ir.timing.cv_pct:.2f}% |" in row
         assert f"<td>{ir.timing.p99_ms:.3f}</td><td>{ir.timing.cv_pct:.2f}%</td>" in html_text
 
-    # Verify adaptive 1-GPU / 1-row training chart & pointer-chasing ladder (no empty >=2 GPUs box)
-    single_gpu_bundle = bundle.model_copy(
-        update={
-            "l0": bundle.l0.model_copy(update={"gpus": bundle.l0.gpus[:1]}),
-            "l1": bundle.l1.model_copy(
-                update={
-                    "cpu": CpuMicroResult(stream_triad_gbps=0.0),
-                    "collectives": None,
-                    "interconnect": bundle.l1.interconnect.model_copy(
-                        update={
-                            "fabric_type": "single_gpu",
-                            "p2p_unidir_matrix_gbps": [],
-                            "p2p_bidir_matrix_gbps": [],
-                            "p2p_latency_matrix_us": [],
-                            "p2p_unidir_median_gbps": None,
-                            "p2p_bidir_median_gbps": None,
-                        }
-                    )
-                    if bundle.l1.interconnect is not None
-                    else None,
-                }
-            ),
-            "l4": bundle.l4.model_copy(update={"train_rows": bundle.l4.train_rows[:1]}),
-        }
+    # Re-export a single-GPU subset without changing the original eight-GPU digest.
+    single = bundle.model_copy()
+    single.manifest = bundle.manifest.model_copy(update={"run_id": "single_gpu_ux"})
+    single.l0 = bundle.l0.model_copy(update={"gpus": bundle.l0.gpus[:1]})
+    single.l4 = bundle.l4.model_copy(update={"train_rows": [train]})
+    single.l1 = bundle.l1.model_copy()
+    single.l1.cpu = CpuMicroResult(stream_triad_gbps=0.0)
+    single.l1.collectives = None
+    single.l1.interconnect = InterconnectP2PResult(
+        host_to_device_pinned_gbps=55, device_to_host_pinned_gbps=54
     )
-    single_dir = export_run_bundle(
-        single_gpu_bundle.model_copy(
-            update={
-                "manifest": single_gpu_bundle.manifest.model_copy(
-                    update={"run_id": "single_gpu_ux"}
-                )
-            }
-        ),
-        out_dir,
-    )
+    single_dir = export_run_bundle(single, out_dir)
+    digest = json.loads((single_dir / "agent_digest.json").read_bytes())
+    assert digest["run_id"] == single.manifest.run_id
+    assert digest["discovered_hardware"]["gpu_count"] == 1
+    assert digest["headline_kpis"]["qwen3_train_peak"]["mode"] == "single_gpu"
+    assert bundle.digest.discovered_hardware["gpu_count"] == 8
+    assert bundle.digest.artifacts["results_json"] == str(run_dir / "results.json")
     single_html = (single_dir / "report.html").read_text(encoding="utf-8")
     assert "Cross-Stage Hardware Efficiency (% of Ceiling)" in single_html
     single_metrics = pq.read_table(single_dir / "metrics.parquet").to_pylist()
@@ -803,8 +784,7 @@ def test_batch_search_preserves_presets_and_reports_observed_results(
             tested_batches=[row.batch_size, batch],
             stop_reason="memory_limit",
         )
-        if extra.phase == "prefill":
-            extra.ttft_p50_ms = 37.23
+        extra.timing = _sample_timing(37.23 if extra.phase == "prefill" else 12.47)
         l4.infer_rows.append(extra)
     monkeypatch.setattr(llmbench, "run_l4_llmbench", lambda *_: (l4, []))
     prediction = PredictedWorkloadPoint(
@@ -832,8 +812,8 @@ def test_batch_search_preserves_presets_and_reports_observed_results(
     monkeypatch.setattr(roofline, "run_l3_roofline", lambda *_: (l3, []))
     bundle, run_dir = execute_benchmark_run(cfg, json_mode=True)
 
-    for name in ("summary.md", "report.html"):
-        text = (run_dir / name).read_text(encoding="utf-8")
+    html = (run_dir / "report.html").read_text(encoding="utf-8")
+    for text in ((run_dir / "summary.md").read_text(encoding="utf-8"), html):
         assert "fixed N,K" in text and "16384 × 8192 × 8192" in text
         assert text.count("17.87 ms / +20.0%") == 1
         assert "364.0" in text and "2577" in text and "size_limit" in text
@@ -848,8 +828,11 @@ def test_batch_search_preserves_presets_and_reports_observed_results(
     kpis = json.loads(raw)["headline_kpis"]
     assert kpis["qwen3_train_peak"]["adaptive"] is False
     infer = kpis["qwen3_infer"]
-    assert infer["prefill_ttft_ms"] == prefill.ttft_p50_ms and not infer["prefill_adaptive"]
+    assert infer["prefill_ttft_ms"] == prefill.timing.p50_ms and not infer["prefill_adaptive"]
     assert infer["decode_batch_size"] == 384 and infer["decode_adaptive"]
+    cards = html.split('<div class="kpi-grid">')[1].split("<nav>")[0]
+    assert "22.340 ms" in cards and "37.230 ms" not in cards
+    assert f"{infer['decode_tpot_ms']:.3f} ms" in cards and "B=384" in cards
     assert infer["decode_peak_scope"] == "best_observed"
     metrics = pq.read_table(run_dir / "metrics.parquet").to_pylist()
     assert [r["adaptive"] for r in metrics if r["category"] == "infer_decode"] == [False, True]

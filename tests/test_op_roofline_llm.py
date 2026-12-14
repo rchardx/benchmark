@@ -939,7 +939,7 @@ def test_live_gpu_qwen3_1_7b_l2_l3_l4_closed_loop_and_static_cache_cudagraph() -
     bf16_dec_b16 = next(r for r in decodes if r.dtype == "bf16" and r.batch_size == 16)
     assert bf16_pf.empirical_mfu_pct is not None
     assert bf16_dec_b1.cuda_graph_enabled is True
-    assert bf16_dec_b1.tpot_p50_ms is not None and bf16_dec_b1.tpot_p50_ms > 0.0
+    assert bf16_dec_b1.timing.p50_ms > 0.0
     assert bf16_dec_b1.empirical_bwu_pct is not None and bf16_dec_b1.empirical_bwu_pct > 15.0
     assert bf16_dec_b16.tokens_per_sec_per_gpu > bf16_dec_b1.tokens_per_sec_per_gpu
 
@@ -961,11 +961,11 @@ def test_live_gpu_qwen3_1_7b_l2_l3_l4_closed_loop_and_static_cache_cudagraph() -
         f"BW={l1.gpu.hbm_triad_gbps:.1f} GB/s | "
         f"Train(B=1,S=256)={bf16_train.tokens_per_sec_per_gpu:.0f} tok/s "
         f"(Emp-MFU={bf16_train.empirical_mfu_pct:.1f}%) | "
-        f"Prefill(S=1024) TTFT={bf16_pf.ttft_p50_ms:.2f} ms "
+        f"Prefill(S=1024) TTFT={bf16_pf.timing.p50_ms:.2f} ms "
         f"(Emp-MFU={bf16_pf.empirical_mfu_pct:.1f}%) | "
-        f"Decode(B=1,ctx=512,CUDAGraph) TPOT={bf16_dec_b1.tpot_p50_ms:.2f} ms "
+        f"Decode(B=1,ctx=512,CUDAGraph) TPOT={bf16_dec_b1.timing.p50_ms:.2f} ms "
         f"({bf16_dec_b1.tokens_per_sec_per_user:.0f} tok/s/user, Emp-BWU={bf16_dec_b1.empirical_bwu_pct:.1f}%) | "
-        f"Decode(B=16,ctx=512) TPOT={bf16_dec_b16.tpot_p50_ms:.2f} ms "
+        f"Decode(B=16,ctx=512) TPOT={bf16_dec_b16.timing.p50_ms:.2f} ms "
         f"({bf16_dec_b16.tokens_per_sec_per_gpu:.0f} tok/s/GPU) | "
         f"L4 suite elapsed={elapsed_s:.1f}s"
     )
