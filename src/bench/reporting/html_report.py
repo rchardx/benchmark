@@ -33,12 +33,18 @@ from bench.reporting.markdown_report import (
     STEP_TIME_NOTE,
     batch_kind,
     batch_label,
-    collective_latency,
-    cpu_triad_gbps,
     gemm_rows,
     inference_prediction,
-    operator_latency,
 )
+from bench.reporting.metrics import (
+    collective_latency,
+    cpu_triad_gbps,
+    operator_latency,
+    operator_throughput,
+    percent_of_peak,
+    size_label,
+)
+from bench.reporting.metrics import format_metric as _fmt
 from bench.reporting.step_time import match_train_row, step_time_components
 
 DTYPE_COLORS: dict[str, str] = {
@@ -77,18 +83,6 @@ def _color(dtype: str) -> str:
     return DTYPE_COLORS.get(dtype, FALLBACK_COLOR)
 
 
-def _fmt(val: float | None, spec: str = ".1f", suffix: str = "") -> str:
-    if val is None:
-        return "n/a"
-    return f"{val:{spec}}{suffix}"
-
-
-def _pct(num: float | None, den: float | None) -> float | None:
-    if num is None or den is None or den <= 0.0:
-        return None
-    return num / den * 100.0
-
-
 def _pct_bar(pct: float | None) -> _Raw:
     """Inline efficiency bar; the bar is clamped to 100% while the label shows the real value."""
     if pct is None:
@@ -122,24 +116,6 @@ def _section(title: str, body: str) -> str:
 
 def _fig_div(fig: go.Figure) -> str:
     return str(fig.to_html(full_html=False, include_plotlyjs=False, config=PLOT_CONFIG))
-
-
-def _size_label(size_bytes: int) -> str:
-    if size_bytes >= 500_000_000:
-        return f"{size_bytes / 1e9:.2f} GB"
-    if size_bytes >= 1024**2:
-        return f"{size_bytes / 1024**2:.0f} MiB"
-    return f"{size_bytes / 1024:.0f} KiB"
-
-
-def _op_shows_tflops(op: OpBenchRow) -> bool:
-    return op.category in {"gemm", "attention", "loss"} or op.arithmetic_intensity >= 16.0
-
-
-def _op_throughput(op: OpBenchRow) -> str:
-    if _op_shows_tflops(op):
-        return f"{op.achieved_tflops:.2f} TFLOPS"
-    return f"{op.achieved_gbps:.1f} GB/s"
 
 
 def _model_spec(bundle: BenchmarkRunBundle) -> ModelSpec:
@@ -488,10 +464,10 @@ def build_training_figure(bundle: BenchmarkRunBundle) -> go.Figure:
     l0, l1 = bundle.l0, bundle.l1
     if l1 is not None:
         if l1.gpu is not None and l0.gpus:
-            v = _pct(l1.gpu.hbm_triad_gbps, l0.gpus[0].derived_mem_bw_spec_gbps)
+            v = percent_of_peak(l1.gpu.hbm_triad_gbps, l0.gpus[0].derived_mem_bw_spec_gbps)
             if v is not None:
                 entries.append(("GPU BabelStream Triad (vs. L0 spec BW)", v))
-        v = _pct(cpu_triad_gbps(l1), l0.cpu.derived_mem_bw_spec_gbps)
+        v = percent_of_peak(cpu_triad_gbps(l1), l0.cpu.derived_mem_bw_spec_gbps)
         if v is not None:
             entries.append(("CPU STREAM Triad (vs. L0 spec BW)", v))
     if bundle.l2 is not None:
@@ -774,7 +750,7 @@ def build_fabric_figure(bundle: BenchmarkRunBundle) -> go.Figure | None:
         vals = [
             ic.host_to_device_pinned_gbps,
             ic.device_to_host_pinned_gbps,
-            ic.bidir_h2d_d2h_gbps or 0.0,
+            ic.bidir_h2d_d2h_gbps,
         ]
         fig.add_trace(
             go.Bar(
@@ -782,14 +758,14 @@ def build_fabric_figure(bundle: BenchmarkRunBundle) -> go.Figure | None:
                 y=vals,
                 width=0.45,
                 marker_color="#2563eb",
-                text=[f"{v:.1f} GB/s" for v in vals],
+                text=[_fmt(v, ".1f", " GB/s") for v in vals],
                 textposition="outside",
                 cliponaxis=False,
             )
         )
         fig.update_layout(
             title="Host ↔ GPU Pinned PCIe Bandwidth",
-            yaxis={"title": "GB/s", "range": [0, max(vals) * 1.2]},
+            yaxis={"title": "GB/s", "range": [0, max(v for v in vals if v is not None) * 1.2]},
         )
     fig.update_layout(template="plotly_white", height=400)
     return fig
@@ -847,7 +823,7 @@ def build_filesystem_figure(bundle: BenchmarkRunBundle) -> go.Figure | None:
             go.Bar(
                 name=name,
                 x=mounts,
-                y=[v or 0.0 for v in vals],
+                y=vals,
                 marker_color=color,
                 text=[_fmt(v, ".2f") for v in vals],
                 textposition="outside",
@@ -879,7 +855,7 @@ def _kpi_cards(bundle: BenchmarkRunBundle) -> str:
             (
                 "CPU STREAM Triad",
                 f"{cpu_bw:.1f} GB/s",
-                f"{_fmt(_pct(cpu_bw, l0.cpu.derived_mem_bw_spec_gbps), '.0f', '%')} of L0 spec",
+                f"{_fmt(percent_of_peak(cpu_bw, l0.cpu.derived_mem_bw_spec_gbps), '.0f', '%')} of L0 spec",
             )
         )
     else:
@@ -891,7 +867,7 @@ def _kpi_cards(bundle: BenchmarkRunBundle) -> str:
             (
                 "GPU BabelStream Triad",
                 f"{l1.gpu.hbm_triad_gbps:.0f} GB/s",
-                f"{_fmt(_pct(l1.gpu.hbm_triad_gbps, spec_bw), '.0f', '%')} of L0 spec",
+                f"{_fmt(percent_of_peak(l1.gpu.hbm_triad_gbps, spec_bw), '.0f', '%')} of L0 spec",
             )
         )
         mamf = l1.gpu.mamf_tflops
@@ -1057,7 +1033,7 @@ def _ceilings_table(bundle: BenchmarkRunBundle) -> str:
             "STREAM Triad",
             _fmt(cpu.derived_mem_bw_spec_gbps, ".1f", " GB/s"),
             _fmt(cpu_bw, ".1f", " GB/s"),
-            _pct_bar(_pct(cpu_bw, cpu.derived_mem_bw_spec_gbps)),
+            _pct_bar(percent_of_peak(cpu_bw, cpu.derived_mem_bw_spec_gbps)),
         ],
     ]
     for dt, tf in sorted(l1.cpu.compute_tflops.items()):
@@ -1068,7 +1044,7 @@ def _ceilings_table(bundle: BenchmarkRunBundle) -> str:
                 f"{dt.upper()} matmul",
                 _fmt(spec, ".2f", " TFLOPS"),
                 f"{tf:.2f} TFLOPS",
-                _pct_bar(_pct(tf, spec)),
+                _pct_bar(percent_of_peak(tf, spec)),
             ]
         )
     if l1.cpu.single_core_ghz is not None:
@@ -1114,7 +1090,7 @@ def _ceilings_table(bundle: BenchmarkRunBundle) -> str:
                 "BabelStream Triad",
                 _fmt(spec_bw, ".1f", " GB/s"),
                 f"{l1.gpu.hbm_triad_gbps:.1f} GB/s",
-                _pct_bar(_pct(l1.gpu.hbm_triad_gbps, spec_bw)),
+                _pct_bar(percent_of_peak(l1.gpu.hbm_triad_gbps, spec_bw)),
             ]
         )
         if l1.gpu.llc_bandwidth_gbps is not None:
@@ -1124,14 +1100,14 @@ def _ceilings_table(bundle: BenchmarkRunBundle) -> str:
         for dt, tf in l1.gpu.mamf_tflops.items():
             spec = g0.derived_dense_tflops_spec.get(dt) if g0 else None
             per_w = l1.gpu.mamf_tflops_per_watt.get(dt)
-            extra = f" ({per_w:.2f} TFLOPS/W)" if per_w else ""
+            extra = f" ({per_w:.2f} TFLOPS/W)" if per_w is not None else ""
             rows.append(
                 [
                     "GPU",
                     f"{dt.upper()} dense MAMF",
                     _fmt(spec, ".1f", " TFLOPS"),
                     f"{tf:.1f} TFLOPS{extra}",
-                    _pct_bar(_pct(tf, spec)),
+                    _pct_bar(percent_of_peak(tf, spec)),
                 ]
             )
         if l1.gpu.active_sm_cu_verified is not None:
@@ -1246,7 +1222,7 @@ def _ops_table(bundle: BenchmarkRunBundle) -> str:
                     operator_latency(op.timing),
                     f"{op.timing.cv_pct:.2f}%",
                     f"{op.timing.iters} / {op.timing.measured_ms:.2f}",
-                    _op_throughput(op),
+                    operator_throughput(op),
                     _pct_bar(op.kernel_efficiency_pct),
                 ]
             )
@@ -1275,7 +1251,7 @@ def _overlap_table(bundle: BenchmarkRunBundle) -> str:
         [
             ov.label,
             ov.collective,
-            _size_label(ov.msg_size_bytes),
+            size_label(ov.msg_size_bytes),
             f"{ov.gemm_alone_ms:.3f}",
             f"{ov.comm_alone_ms:.3f}",
             f"{ov.concurrent_ms:.3f}",
@@ -1410,11 +1386,7 @@ def _fabric_tables(bundle: BenchmarkRunBundle) -> str:
             ],
             [
                 "P2P symmetry (min / median)",
-                _fmt(
-                    (ic.p2p_symmetry_ratio or 0.0) * 100 if ic.p2p_symmetry_ratio else None,
-                    ".1f",
-                    "%",
-                ),
+                _fmt(ic.p2p_symmetry_ratio, ".1%"),
             ],
             ["GPUDirect RDMA / Storage verified", f"{ic.gdr_verified} / {ic.gds_verified}"],
         ]
@@ -1425,7 +1397,7 @@ def _fabric_tables(bundle: BenchmarkRunBundle) -> str:
         rows = [
             [
                 r.collective,
-                _size_label(r.size_bytes),
+                size_label(r.size_bytes),
                 r.label or "-",
                 r.ranks,
                 collective_latency(r),

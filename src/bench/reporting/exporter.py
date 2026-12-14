@@ -25,6 +25,7 @@ from bench.core.models import (
 )
 from bench.reporting.html_report import generate_html_report
 from bench.reporting.markdown_report import generate_markdown_report
+from bench.reporting.metrics import cpu_triad_gbps
 
 MAX_AGENT_DIGEST_BYTES = 4096
 
@@ -39,8 +40,8 @@ def build_headline_kpis(
     """Extract compact, high-signal KPIs across L1->L4 for `agent_digest.json`."""
     kpis: dict[str, Any] = {}
     if l1 is not None:
-        if l1.cpu.stream_triad_gbps:
-            kpis["cpu_stream_triad_gbps"] = round(l1.cpu.stream_triad_gbps, 2)
+        if (cpu_bw := cpu_triad_gbps(l1)) is not None:
+            kpis["cpu_stream_triad_gbps"] = round(cpu_bw, 2)
         if l1.gpu is not None:
             kpis["gpu_hbm_triad_gbps"] = round(l1.gpu.hbm_triad_gbps, 2)
             kpis["gpu_mamf_tflops"] = {k: round(v, 2) for k, v in l1.gpu.mamf_tflops.items()}
@@ -189,7 +190,7 @@ def _write_metrics_parquet(bundle: BenchmarkRunBundle, path: Path) -> None:
     run_id = bundle.manifest.run_id
 
     if bundle.l1 is not None:
-        if bundle.l1.cpu.stream_triad_gbps:
+        if (cpu_bw := cpu_triad_gbps(bundle.l1)) is not None:
             rows.append(
                 {
                     "run_id": run_id,
@@ -197,7 +198,7 @@ def _write_metrics_parquet(bundle: BenchmarkRunBundle, path: Path) -> None:
                     "category": "cpu_memory",
                     "name": "stream_triad",
                     "dtype": "fp64",
-                    "throughput": bundle.l1.cpu.stream_triad_gbps,
+                    "throughput": cpu_bw,
                     "unit": "GB/s",
                 }
             )
@@ -255,40 +256,25 @@ def _write_metrics_parquet(bundle: BenchmarkRunBundle, path: Path) -> None:
                     }
                 )
         for fs in bundle.l1.filesystems:
-            rows.append(
-                {
-                    "run_id": run_id,
-                    "stage": "L1",
-                    "category": "filesystem_cold_read",
-                    "name": fs.mountpoint,
-                    "dtype": fs.fstype,
-                    "p50_ms": None,
-                    "p99_ms": None,
-                    "throughput": float(fs.seq_read_4m_cold_gbps or 0.0),
-                    "unit": "GB/s",
-                    "efficiency_pct": None,
-                }
-            )
-            rows.append(
-                {
-                    "run_id": run_id,
-                    "stage": "L1",
-                    "category": "filesystem_warm_read",
-                    "name": fs.mountpoint,
-                    "dtype": fs.fstype,
-                    "p50_ms": None,
-                    "p99_ms": None,
-                    "throughput": float(fs.seq_read_4m_warm_gbps),
-                    "unit": "GB/s",
-                    "efficiency_pct": None,
-                }
-            )
+            for category, rate in (
+                ("filesystem_cold_read", fs.seq_read_4m_cold_gbps),
+                ("filesystem_warm_read", fs.seq_read_4m_warm_gbps),
+            ):
+                rows.append(
+                    {
+                        "run_id": run_id,
+                        "stage": "L1",
+                        "category": category,
+                        "name": fs.mountpoint,
+                        "dtype": fs.fstype,
+                        "throughput": rate,
+                        "unit": "GB/s",
+                    }
+                )
 
     if bundle.l2 is not None:
         for op in bundle.l2.ops:
-            show_tflops = (
-                op.category in {"gemm", "attention", "loss"} or op.arithmetic_intensity >= 16.0
-            )
+            rate, unit = op.throughput
             rows.append(
                 {
                     "run_id": run_id,
@@ -297,11 +283,9 @@ def _write_metrics_parquet(bundle: BenchmarkRunBundle, path: Path) -> None:
                     "name": f"{op.op_name}[{op.shape_desc}]",
                     "dtype": op.dtype,
                     **_timing_columns(op.timing),
-                    "throughput": float(op.achieved_tflops if show_tflops else op.achieved_gbps),
-                    "unit": "TFLOPS" if show_tflops else "GB/s",
-                    "efficiency_pct": float(op.kernel_efficiency_pct)
-                    if op.kernel_efficiency_pct is not None
-                    else None,
+                    "throughput": rate,
+                    "unit": unit,
+                    "efficiency_pct": op.kernel_efficiency_pct,
                 }
             )
 

@@ -12,6 +12,7 @@ from rich.table import Table
 
 from bench.config.schemas import ReferenceCardSpec
 from bench.core.models import BenchmarkRunBundle, ResultModel
+from bench.reporting.metrics import cpu_triad_gbps
 
 
 class MetricDiffRow(ResultModel):
@@ -74,8 +75,8 @@ def _add_diff(
 def _extract_flat_metrics(bundle: BenchmarkRunBundle) -> dict[str, tuple[float, str]]:
     out: dict[str, tuple[float, str]] = {}
     if bundle.l1 is not None:
-        if bundle.l1.cpu.stream_triad_gbps:
-            out["L1 CPU STREAM Triad"] = (bundle.l1.cpu.stream_triad_gbps, "GB/s")
+        if (cpu_bw := cpu_triad_gbps(bundle.l1)) is not None:
+            out["L1 CPU STREAM Triad"] = (cpu_bw, "GB/s")
         for dt, tf in bundle.l1.cpu.compute_tflops.items():
             out[f"L1 CPU Matmul ({dt.upper()})"] = (tf, "TFLOPS")
         if bundle.l1.gpu is not None:
@@ -249,7 +250,7 @@ def compare_run_to_reference(run: BenchmarkRunBundle, ref: ReferenceCardSpec) ->
                 rows,
                 "CPU STREAM Triad vs. Ref DDR Peak",
                 "GB/s",
-                run.l1.cpu.stream_triad_gbps or None,
+                cpu_triad_gbps(run.l1),
                 ref.memory_bw_gbps * sock,
             )
             for dt, emp_tf in run.l1.cpu.compute_tflops.items():

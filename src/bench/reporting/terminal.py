@@ -12,14 +12,10 @@ from rich.table import Table
 from rich.text import Text
 
 from bench.core.models import Anomaly, BenchmarkRunBundle, L0ProbeResult
-from bench.reporting.markdown_report import batch_label, collective_latency, cpu_triad_gbps
+from bench.reporting.markdown_report import batch_label
+from bench.reporting.metrics import collective_latency, cpu_triad_gbps, percent_of_peak, size_label
+from bench.reporting.metrics import format_metric as _fmt
 from bench.reporting.step_time import step_time_components
-
-
-def _fmt_opt(val: float | None, fmt: str = ".1f", suffix: str = "") -> str:
-    if val is None:
-        return "n/a"
-    return f"{val:{fmt}}{suffix}"
 
 
 def _bar(fraction: float, width: int = 28) -> str:
@@ -157,53 +153,41 @@ def render_run_dashboard(
 
         cpu_bw_spec = cpu.derived_mem_bw_spec_gbps
         bandwidth = cpu_triad_gbps(l1)
-        cpu_bw_eff = (
-            f"{bandwidth / cpu_bw_spec * 100:.1f}%"
-            if bandwidth and cpu_bw_spec and cpu_bw_spec > 0
-            else "n/a"
-        )
         t1a.add_row(
             f"CPU ({cpu.physical_cores}C)",
             "System Memory STREAM Triad",
-            _fmt_opt(cpu_bw_spec, ".1f", " GB/s"),
-            _fmt_opt(bandwidth, ".1f", " GB/s"),
-            cpu_bw_eff,
+            _fmt(cpu_bw_spec, ".1f", " GB/s"),
+            _fmt(bandwidth, ".1f", " GB/s"),
+            _fmt(percent_of_peak(bandwidth, cpu_bw_spec), ".1f", "%"),
         )
         for dt, tf in sorted(l1.cpu.compute_tflops.items()):
             c_spec = cpu.derived_dense_tflops_spec.get(dt)
-            c_eff = f"{tf / c_spec * 100:.1f}%" if c_spec and c_spec > 0 else "self-base"
             t1a.add_row(
                 f"CPU ({cpu.physical_cores}C)",
                 f"CPU {dt.upper()} Matmul",
-                _fmt_opt(c_spec, ".2f", " TFLOPS"),
+                _fmt(c_spec, ".2f", " TFLOPS"),
                 f"{tf:.2f} TFLOPS",
-                c_eff,
+                _fmt(percent_of_peak(tf, c_spec), ".1f", "%"),
             )
 
         if l1.gpu is not None:
             g0 = l0.gpus[0] if l0.gpus else None
             for dt, tf in l1.gpu.mamf_tflops.items():
                 g_spec = g0.derived_dense_tflops_spec.get(dt) if g0 else None
-                g_eff = f"{tf / g_spec * 100:.1f}%" if g_spec and g_spec > 0 else "self-base"
                 t1a.add_row(
                     "GPU Compute",
                     f"{dt.upper()} Dense MAMF (per GPU)",
-                    _fmt_opt(g_spec, ".1f", " TFLOPS"),
+                    _fmt(g_spec, ".1f", " TFLOPS"),
                     f"{tf:.1f} TFLOPS",
-                    g_eff,
+                    _fmt(percent_of_peak(tf, g_spec), ".1f", "%"),
                 )
             hbm_spec = g0.derived_mem_bw_spec_gbps if g0 else None
-            hbm_eff = (
-                f"{l1.gpu.hbm_triad_gbps / hbm_spec * 100:.1f}%"
-                if hbm_spec and hbm_spec > 0
-                else "self-base"
-            )
             t1a.add_row(
                 "GPU Memory",
                 "BabelStream Triad",
-                _fmt_opt(hbm_spec, ".1f", " GB/s"),
+                _fmt(hbm_spec, ".1f", " GB/s"),
                 f"{l1.gpu.hbm_triad_gbps:.1f} GB/s",
-                hbm_eff,
+                _fmt(percent_of_peak(l1.gpu.hbm_triad_gbps, hbm_spec), ".1f", "%"),
             )
 
         if l1.interconnect is not None:
@@ -218,7 +202,7 @@ def render_run_dashboard(
 
         if l1.stability is not None:
             st = l1.stability
-            droop_str = _fmt_opt(st.clock_droop_pct, "+.2f", "%")
+            droop_str = _fmt(st.clock_droop_pct, "+.2f", "%")
             t1a.add_row(
                 "Thermal / ECC",
                 f"{st.duration_seconds:.0f}s Power-Virus Burn",
@@ -241,7 +225,7 @@ def render_run_dashboard(
             t1b.add_column("Latency", justify="right")
             t1b.add_column("algbw", justify="right")
             t1b.add_column("busbw / Overlap", justify="right")
-            t1b.add_column("Symmetry / Jitter", justify="right")
+            t1b.add_column("Min/med or p99/p50", justify="right")
 
             if has_p2p and l1.interconnect is not None:
                 ic = l1.interconnect
@@ -250,37 +234,22 @@ def render_run_dashboard(
                     if len(ic.p2p_latency_matrix_us) >= 2 and len(ic.p2p_latency_matrix_us[0]) >= 2
                     else "n/a"
                 )
-                sym = (
-                    f"min/med {ic.p2p_symmetry_ratio * 100:.1f}%"
-                    if ic.p2p_symmetry_ratio
-                    else "n/a"
-                )
                 t1b.add_row(
                     f"P2P {len(l0.gpus)}x{len(l0.gpus)} Mesh Unidir / Bidir ({ic.fabric_type})",
                     p2p_lat,
-                    _fmt_opt(ic.p2p_unidir_median_gbps, ".1f", " GB/s"),
-                    _fmt_opt(ic.p2p_bidir_median_gbps, ".1f", " GB/s"),
-                    sym,
+                    _fmt(ic.p2p_unidir_median_gbps, ".1f", " GB/s"),
+                    _fmt(ic.p2p_bidir_median_gbps, ".1f", " GB/s"),
+                    _fmt(ic.p2p_symmetry_ratio, ".1%"),
                 )
             if has_coll and l1.collectives is not None:
                 for r in l1.collectives.rows:
-                    sz_str = (
-                        f"{r.size_bytes / 1e9:.2f} GB"
-                        if r.size_bytes >= 500_000_000
-                        else (
-                            f"{r.size_bytes / (1024**2):.0f} MiB"
-                            if r.size_bytes >= 1024**2
-                            else f"{r.size_bytes / 1024:.0f} KiB"
-                        )
-                    )
                     lbl = f" ({r.label})" if r.label else ""
-                    jit = f"p99 {r.jitter_p99_over_p50:.2f}x" if r.jitter_p99_over_p50 else "n/a"
                     t1b.add_row(
-                        f"{r.collective} · {sz_str}{lbl}",
+                        f"{r.collective} · {size_label(r.size_bytes)}{lbl}",
                         collective_latency(r),
                         f"{r.algbw_gbps:.1f} GB/s",
                         f"{r.busbw_gbps:.1f} GB/s",
-                        jit,
+                        _fmt(r.jitter_p99_over_p50, ".2f", "x"),
                     )
             if has_ovlp and bundle.l2 is not None:
                 for ov in bundle.l2.comm_overlaps:
@@ -305,15 +274,15 @@ def render_run_dashboard(
             t2.add_column("4K Rand R IOPS (p99)", justify="right")
             t2.add_column("Meta Create / Unlink", justify="right")
             for fs in l1.filesystems:
-                cold_r = _fmt_opt(fs.seq_read_4m_cold_gbps, ".2f", "")
+                cold_r = _fmt(fs.seq_read_4m_cold_gbps, ".2f")
                 ratio = (
                     f" ({fs.warm_over_cold_read_ratio:.1f}x)"
-                    if fs.warm_over_cold_read_ratio
+                    if fs.warm_over_cold_read_ratio is not None
                     else ""
                 )
-                odir_w = _fmt_opt(fs.seq_write_4m_odirect_gbps, ".2f", "")
+                odir_w = _fmt(fs.seq_write_4m_odirect_gbps, ".2f")
                 iops_s = (
-                    f"{fs.rand_read_4k_cold_iops / 1000:.1f}k ({fs.rand_read_4k_cold_p99_us or 0:.0f} us)"
+                    f"{fs.rand_read_4k_cold_iops / 1000:.1f}k ({_fmt(fs.rand_read_4k_cold_p99_us, '.0f', ' us')})"
                     if fs.rand_read_4k_cold_iops is not None
                     else "n/a"
                 )
@@ -353,9 +322,9 @@ def render_run_dashboard(
                     f"{tr.time_per_micro_step_ms:.2f} ms",
                     f"{tr.tokens_per_sec_per_gpu:,.0f}",
                     f"{tr.tokens_per_sec_node:,.0f}",
-                    _fmt_opt(tr.empirical_mfu_pct, ".1f", "%") + l0_s,
-                    _fmt_opt(tr.weak_scaling_efficiency_pct, ".1f", "%"),
-                    _fmt_opt(tr.exposed_comm_ms, "+.2f" if tr.world_size > 1 else ".2f", " ms"),
+                    _fmt(tr.empirical_mfu_pct, ".1f", "%") + l0_s,
+                    _fmt(tr.weak_scaling_efficiency_pct, ".1f", "%"),
+                    _fmt(tr.exposed_comm_ms, "+.2f" if tr.world_size > 1 else ".2f", " ms"),
                 )
             renderables.append(t3a)
 
@@ -378,7 +347,7 @@ def render_run_dashboard(
                     f"{ir.latency_metric} {ir.timing.p50_ms:.2f} / {ir.timing.p99_ms:.2f} ms",
                     f"{ir.tokens_per_sec_per_gpu:,.0f}",
                     f"{ir.tokens_per_sec_node:,.0f}",
-                    _fmt_opt(eff, ".1f", f"% {name}"),
+                    _fmt(eff, ".1f", f"% {name}"),
                 )
             renderables.append(t3b)
 

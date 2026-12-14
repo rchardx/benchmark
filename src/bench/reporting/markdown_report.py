@@ -6,32 +6,19 @@ from bench.config.schemas import DTYPE_EFFECTIVE_BYTES
 from bench.core.models import (
     BatchRow,
     BenchmarkRunBundle,
-    CollectivePointRow,
     InferRow,
     L1MicroResult,
     L3RooflineResult,
-    TimingSummary,
 )
+from bench.reporting.metrics import (
+    collective_latency,
+    cpu_triad_gbps,
+    operator_latency,
+    operator_throughput,
+    size_label,
+)
+from bench.reporting.metrics import format_metric as _fmt
 from bench.reporting.step_time import step_time_components
-
-
-def _fmt(val: float | None, spec: str = ".2f", suffix: str = "") -> str:
-    if val is None:
-        return "n/a"
-    return f"{val:{spec}}{suffix}"
-
-
-def collective_latency(row: CollectivePointRow) -> str:
-    """External tools report a time without a sample distribution."""
-    if row.tool_time_us is not None:
-        return f"{row.tool_time_us:.2f} us ({row.backend_runner})"
-    return _fmt(row.latency_p50_us, ".2f", " us (p50)")
-
-
-def operator_latency(timing: TimingSummary) -> str:
-    """Keep microsecond-scale differences visible alongside millisecond operators."""
-    return " / ".join(f"{ms * 1000:,.2f}" for ms in (timing.p50_ms, timing.p99_ms, timing.max_ms))
-
 
 REPORT_GLOSSARY = {
     "Benchmark stages": (
@@ -79,13 +66,6 @@ STEP_TIME_NOTE = (
     "the L1 measured ceiling. Signed estimates and a residual reconcile that baseline with "
     "the measured L4 step. They are not independently measured causes of latency."
 )
-
-
-def cpu_triad_gbps(l1: L1MicroResult | None) -> float | None:
-    """Older reports recorded zero when the CPU microbenchmarks were disabled."""
-    if l1 is None:
-        return None
-    return l1.cpu.stream_triad_gbps or None
 
 
 def inference_prediction(l3: L3RooflineResult | None, row: InferRow) -> str:
@@ -245,7 +225,7 @@ def generate_markdown_report(bundle: BenchmarkRunBundle) -> str:
             )
             if ic.p2p_bidir_median_gbps is not None:
                 lines.append(
-                    f"| Inter-GPU P2P | `{len(l0.gpus)}x{len(l0.gpus)}` Unidir / Bidir Median (`{ic.fabric_type}`) | Mesh | **{_fmt(ic.p2p_unidir_median_gbps, '.1f')} / {ic.p2p_bidir_median_gbps:.1f} GB/s** (symmetry `{_fmt((ic.p2p_symmetry_ratio or 0.0) * 100, '.1f', '%')}`) |"
+                    f"| Inter-GPU P2P | `{len(l0.gpus)}x{len(l0.gpus)}` Unidir / Bidir Median (`{ic.fabric_type}`) | Mesh | **{_fmt(ic.p2p_unidir_median_gbps, '.1f')} / {ic.p2p_bidir_median_gbps:.1f} GB/s** (symmetry `{_fmt(ic.p2p_symmetry_ratio, '.1%')}`) |"
                 )
 
         if l1.stability is not None:
@@ -279,17 +259,8 @@ def generate_markdown_report(bundle: BenchmarkRunBundle) -> str:
                 ]
             )
             for r in l1.collectives.rows:
-                sz = (
-                    f"{r.size_bytes / 1e9:.2f} GB"
-                    if r.size_bytes >= 500_000_000
-                    else (
-                        f"{r.size_bytes / (1024**2):.0f} MiB"
-                        if r.size_bytes >= 1024**2
-                        else f"{r.size_bytes / 1024:.0f} KiB"
-                    )
-                )
                 lines.append(
-                    f"| `{r.collective}` | `{sz}` | {r.label or '-'} | `{collective_latency(r)}` | {r.algbw_gbps:.1f} GB/s | **{r.busbw_gbps:.1f} GB/s** | {_fmt(r.jitter_p99_over_p50, '.2f', 'x')} |"
+                    f"| `{r.collective}` | `{size_label(r.size_bytes)}` | {r.label or '-'} | `{collective_latency(r)}` | {r.algbw_gbps:.1f} GB/s | **{r.busbw_gbps:.1f} GB/s** | {_fmt(r.jitter_p99_over_p50, '.2f', 'x')} |"
                 )
 
         if l1.filesystems:
@@ -304,7 +275,7 @@ def generate_markdown_report(bundle: BenchmarkRunBundle) -> str:
             )
             for fs in l1.filesystems:
                 iops_col = (
-                    f"{fs.rand_read_4k_cold_iops / 1000:.1f}k IOPS (`p99 {fs.rand_read_4k_cold_p99_us or 0:.0f} us`)"
+                    f"{fs.rand_read_4k_cold_iops / 1000:.1f}k IOPS (`p99 {_fmt(fs.rand_read_4k_cold_p99_us, '.0f', ' us')}`)"
                     if fs.rand_read_4k_cold_iops is not None
                     else "n/a"
                 )
@@ -328,16 +299,8 @@ def generate_markdown_report(bundle: BenchmarkRunBundle) -> str:
                 ]
             )
             for op in bundle.l2.ops:
-                show_tflops = (
-                    op.category in {"gemm", "attention", "loss"} or op.arithmetic_intensity >= 16.0
-                )
-                tp = (
-                    f"{op.achieved_tflops:.1f} TFLOPS"
-                    if show_tflops
-                    else f"{op.achieved_gbps:.1f} GB/s"
-                )
                 lines.append(
-                    f"| `{op.op_name}` | `{op.shape_desc}` | `{op.dtype}` | {op.arithmetic_intensity:.1f} | {operator_latency(op.timing)} | {op.timing.cv_pct:.2f}% | {op.timing.iters} / {op.timing.measured_ms:.2f} | **{tp}** | {_fmt(op.kernel_efficiency_pct, '.1f', '%')} |"
+                    f"| `{op.op_name}` | `{op.shape_desc}` | `{op.dtype}` | {op.arithmetic_intensity:.1f} | {operator_latency(op.timing)} | {op.timing.cv_pct:.2f}% | {op.timing.iters} / {op.timing.measured_ms:.2f} | **{operator_throughput(op)}** | {_fmt(op.kernel_efficiency_pct, '.1f', '%')} |"
                 )
         if bundle.l2.comm_overlaps:
             lines.extend(

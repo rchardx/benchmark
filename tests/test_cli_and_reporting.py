@@ -270,16 +270,10 @@ def _mock_dp8(
             FilesystemMountResult(
                 mountpoint=mounts[0].mountpoint,
                 fstype="xfs",
-                engine="native_odirect",
+                engine="native_buffered",
                 scratch_bytes_tested=256 * 1024**2,
-                seq_read_4m_cold_gbps=12.40,
                 seq_read_4m_warm_gbps=46.80,
-                warm_over_cold_read_ratio=3.77,
-                seq_write_4m_odirect_gbps=9.85,
                 seq_write_4m_buffered_fsync_gbps=9.60,
-                rand_read_4k_cold_iops=842_000.0,
-                rand_read_4k_cold_p50_us=42.0,
-                rand_read_4k_cold_p99_us=118.0,
                 meta_create_files_per_s=38_400.0,
                 meta_stat_files_per_s=92_000.0,
                 meta_read_files_per_s=64_000.0,
@@ -297,7 +291,6 @@ def _mock_dp8(
                 seq_write_4m_buffered_fsync_gbps=0.58,
                 rand_read_4k_cold_iops=14_200.0,
                 rand_read_4k_cold_p50_us=920.0,
-                rand_read_4k_cold_p99_us=4800.0,
                 meta_create_files_per_s=420.0,
                 meta_stat_files_per_s=1100.0,
                 meta_read_files_per_s=780.0,
@@ -600,14 +593,10 @@ def test_orchestrator_full_export_and_offline_html_parquet(
 
     # Verify summary.md & Rich terminal dashboard contain DP8, Cold-vs-Warm FS, and Waterfall
     md_text = (run_dir / "summary.md").read_text(encoding="utf-8")
-    assert "DP8 DDP" in md_text
-    assert "DP8 FSDP2" in md_text
-    assert "1716.7 TFLOPS" in md_text
-    assert "6720.0 GB/s" in md_text
+    assert "DP8 DDP" in md_text and "DP8 FSDP2" in md_text
+    assert "p99 n/a" in md_text
     assert "32.5x" in md_text
     assert "STORAGE_CACHE_ILLUSION" in md_text
-    assert "Loss Waterfall" not in md_text
-    assert "Where Does Training Step Time Go?" in md_text
     # Enforce English-only (zero CJK characters in generated Markdown)
     assert not re.search(r"[\u4e00-\u9fff]", md_text)
 
@@ -616,7 +605,7 @@ def test_orchestrator_full_export_and_offline_html_parquet(
     assert "2. Filesystem Speed Matrix" in term_text
     assert "3A. Qwen3-1.7B Single-GPU vs. DP=N Training" in term_text
     assert "4. Step-Time Breakdown (L0 -> L4)" in term_text
-    assert "Loss Waterfall" not in term_text
+    assert "Loss Waterfall" not in term_text and "self-base" not in term_text
 
     # Verify report.html is 100% offline and covers all 5 first-class UX requirements
     html_text = (run_dir / "report.html").read_text(encoding="utf-8")
@@ -624,8 +613,6 @@ def test_orchestrator_full_export_and_offline_html_parquet(
     assert '<script src="http' not in html_text.lower()
     assert '<link href="http' not in html_text.lower()
     assert "markers+text" not in html_text
-    assert "Loss Waterfall" not in html_text
-    assert "Where Does Training Step Time Go?" in html_text
     # The 498 ms FSDP2 step has two 249 ms micro-steps; the closest micro-step is DDP.
     assert '<div class="pill-v">79.8%</div>' in html_text
     cards = html_text.split('<div class="kpi-grid">')[1].split("<nav>")[0]
@@ -664,6 +651,9 @@ def test_orchestrator_full_export_and_offline_html_parquet(
     assert bundle.l2 is not None and load_run_bundle(run_dir).l2 == bundle.l2
     timing = bundle.l2.ops[0].timing
     for report in (md_text, html_text):
+        assert "Where Does Training Step Time Go?" in report and "Loss Waterfall" not in report
+        assert "1716.70 TFLOPS" in report and "6720.0 GB/s" in report
+        assert "7613.00 us (nccl-tests)" in report
         assert "p50 / p99 / max (µs)" in report and "Samples / timed ms" in report
         assert (
             f"{timing.p50_ms * 1000:,.2f} / {timing.p99_ms * 1000:,.2f} / {timing.max_ms * 1000:,.2f}"
@@ -736,17 +726,22 @@ def test_orchestrator_full_export_and_offline_html_parquet(
     assert 'class="pill mfu"' not in single_html  # No row matches the FSDP2 waterfall.
 
     # Verify Parquet tables read cleanly via PyArrow
-    metrics_tbl = pq.read_table(run_dir / "metrics.parquet")
+    metrics = pq.read_table(run_dir / "metrics.parquet").to_pylist()
     telem_tbl = pq.read_table(run_dir / "telemetry.parquet")
-    assert "7613.00 us (nccl-tests)" in md_text and "7613.00 us (nccl-tests)" in html_text
     times = {
         r["name"]: (r["p50_ms"], r["tool_time_ms"])
-        for r in metrics_tbl.to_pylist()
+        for r in metrics
         if r["category"] == "collective"
     }
     assert times["AllReduce_3441150000"] == (None, 7.613)
     assert times["AllReduce_26214400"] == (pytest.approx(0.07123), None)
-    assert metrics_tbl.num_rows >= 8
+    cold = {r["name"]: r["throughput"] for r in metrics if r["category"] == "filesystem_cold_read"}
+    assert cold == {str(mount_dir): None, "/mnt/shared_nfs": 1.18}
+    assert [(r["throughput"], r["unit"]) for r in metrics if r["stage"] == "L2"] == [
+        (1812.0, "TFLOPS"),
+        (1716.7, "TFLOPS"),
+        (6720.0, "GB/s"),
+    ]
     assert telem_tbl["stage"].to_pylist() == [
         "L1_micro",
         "L1_filesystem",
