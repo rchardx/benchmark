@@ -45,7 +45,7 @@ from bench.reporting.metrics import (
     size_label,
 )
 from bench.reporting.metrics import format_metric as _fmt
-from bench.reporting.step_time import match_train_row, step_time_components
+from bench.reporting.step_time import step_time_components
 
 DTYPE_COLORS: dict[str, str] = {
     "bf16": "#2563eb",
@@ -1318,7 +1318,7 @@ def _step_time_section(bundle: BenchmarkRunBundle) -> str:
     )
     if bundle.l3 is None or not bundle.l3.waterfalls:
         return banner + '<div class="callout info">No step-time breakdown is available.</div>'
-    train_rows = bundle.l4.train_rows if bundle.l4 is not None else []
+    train_rows = bundle.l4.waterfall_rows if bundle.l4 is not None else {}
     keys = list(bundle.l3.waterfalls)
     selector = ""
     if len(keys) > 1:
@@ -1327,7 +1327,7 @@ def _step_time_section(bundle: BenchmarkRunBundle) -> str:
     blocks = []
     for i, key in enumerate(keys):
         wf = bundle.l3.waterfalls[key]
-        tr = match_train_row(key, train_rows)
+        tr = train_rows.get(key)
         pills = [
             ("L0 Datasheet Peak Floor", _fmt(wf.l0_ideal_ms, ".1f", " ms")),
             ("L1 Measured Hardware Floor", f"{wf.l1_empirical_floor_ms:.1f} ms"),

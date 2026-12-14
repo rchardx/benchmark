@@ -290,8 +290,13 @@ def _write_metrics_parquet(bundle: BenchmarkRunBundle, path: Path) -> None:
             )
 
     if bundle.l4 is not None:
+        train_rows = bundle.l4.waterfall_rows
         for tr in bundle.l4.train_rows:
-            wf = bundle.l3.waterfalls.get(tr.regime_key) if bundle.l3 else None
+            wf = (
+                bundle.l3.waterfalls.get(tr.regime_key)
+                if bundle.l3 and tr.regime_key in train_rows
+                else None
+            )
             rows.append(
                 {
                     "run_id": run_id,

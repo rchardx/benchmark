@@ -25,9 +25,11 @@ from bench.core.models import (
     L0ProbeResult,
     L1MicroResult,
     TimingSummary,
+    TrainingStep,
     TrainRow,
     estimate_dp_communication,
     measured_ceilings,
+    training_step,
 )
 from bench.core.timer import _should_stop_early, benchmark_callable
 from bench.llmbench.batches import run_batches
@@ -36,11 +38,7 @@ from bench.llmbench.synthetic_qwen import (
     generate_zipfian_tokens,
 )
 
-type _StepBaselines = dict[tuple[str, int, int, int], float]
-
-
-def _step_key(dtype: str, pt: TrainPointSpec) -> tuple[str, int, int, int]:
-    return dtype, pt.micro_batch_size, pt.seq_len, pt.grad_accum_steps
+type _StepBaselines = dict[TrainingStep, float]
 
 
 def _find_free_port() -> int:
@@ -355,7 +353,7 @@ def _run_single_device_training_for_dtype(
         row.checkpointed = _checkpointing(model)
         # A DP baseline must come from a comparable fixed, eager optimizer step.
         if not extra and not row.compiled and not row.checkpointed:
-            baselines[_step_key(dtype, pt)] = row.timing.p50_ms
+            baselines[training_step(dtype, pt)] = row.timing.p50_ms
         return row
 
     rows = run_batches(
@@ -634,7 +632,7 @@ def run_distributed_dp_benchmark(
                 l1=l1,
                 liger_enabled=bool(rec["liger_enabled"]),
                 compiled=False,
-                single_gpu_step_ms=baselines.get(_step_key(dtype, pt)),
+                single_gpu_step_ms=baselines.get(training_step(dtype, pt)),
             )
         )
     return dp_rows

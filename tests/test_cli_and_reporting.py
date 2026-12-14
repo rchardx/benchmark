@@ -54,7 +54,6 @@ from bench.core.models import (
     TokenShape,
     TrainRow,
     WaterfallBuckets,
-    inference_key,
 )
 from bench.core.orchestrator import execute_benchmark_run
 from bench.microbench import suite as microbench
@@ -830,7 +829,7 @@ def test_batch_search_preserves_presets_and_reports_observed_results(
     prediction = PredictedWorkloadPoint(
         workload_type="prefill",
         dtype=prefill.dtype,
-        key=inference_key("prefill", 1, 8192, prefill.kv_dtype),
+        key="prefill_b1_s8192_kvbf16_gen1_keep1_eager",
         l1_floor_ms=10,
         predicted_ms=17.872,
         dominant_bound="compute",
@@ -847,6 +846,8 @@ def test_batch_search_preserves_presets_and_reports_observed_results(
         {"batch_size": 2},
         {"seq_or_context_len": 2048},
         {"world_size": 8},
+        {"dp_replicas": 8},
+        {"tp_degree": 2},
     ):
         assert l3.match_inference(prefill.model_copy(update=change)) is None
     monkeypatch.setattr(roofline, "run_l3_roofline", lambda *_: (l3, []))
@@ -973,38 +974,29 @@ def test_compare_runs_env_drift_and_reference_catalog(
     _mock_dp8(monkeypatch, mount_dir, with_warning=True)
     bundle_a, dir_a = execute_benchmark_run(cfg, json_mode=True)
 
-    # Build a second run bundle with powersave governor drift and lower STREAM BW
-    l0_b = bundle_a.l0.model_copy(
-        update={
-            "fingerprint": bundle_a.l0.fingerprint.model_copy(update={"cpu_governor": "powersave"}),
-        }
-    )
-    assert bundle_a.l1 is not None
-    l1_b = bundle_a.l1.model_copy(
-        update={"cpu": bundle_a.l1.cpu.model_copy(update={"stream_triad_gbps": 810.0})}
-    )
-    bundle_b = bundle_a.model_copy(
-        update={
-            "manifest": bundle_a.manifest.model_copy(update={"run_id": "run_b_powersave"}),
-            "l0": l0_b,
-            "l1": l1_b,
-        }
-    )
-    dir_b = export_run_bundle(bundle_b, out_dir)
+    bundle_b = load_run_bundle(dir_a)
+    assert bundle_b.l1 is not None and bundle_b.l4 is not None
+    bundle_b.manifest.run_id = "run_b_powersave"
+    bundle_b.l0.fingerprint.cpu_governor = "powersave"
+    bundle_b.manifest.fingerprint = bundle_b.l0.fingerprint
+    bundle_b.l1.cpu.stream_triad_gbps = 810.0
+    bundle_b.l4.infer_rows.reverse()
+    comp = compare_runs(bundle_a, bundle_b)
+    l4_metrics = [m for m in comp.metrics if m.metric.startswith("L4 ")]
+    assert len(l4_metrics) == 5 and all(m.delta_pct == 0 for m in l4_metrics)
 
-    comp = compare_runs(load_run_bundle(dir_a), load_run_bundle(dir_b))
-    assert bundle_b.l4 is not None
-    other_path = bundle_b.model_copy(deep=True)
-    assert other_path.l4 is not None
-    for train_row in other_path.l4.train_rows:
-        train_row.checkpointed = not train_row.checkpointed
-    for infer_row in other_path.l4.infer_rows:
-        infer_row.adaptive = True
-    assert any(m.metric.startswith("L4 Train") for m in comp.metrics)
-    assert not any(m.metric.startswith("L4 ") for m in compare_runs(bundle_a, other_path).metrics)
+    single, ddp, fsdp = bundle_b.l4.train_rows
+    single.checkpointed = False
+    ddp.model_id = "tiny_qwen3"
+    bundle_b.l4.train_rows.append(fsdp.model_copy())
+    decode, prefill = bundle_b.l4.infer_rows
+    decode.adaptive = True
+    prefill.world_size = prefill.dp_replicas = 1
+    assert not any(m.metric.startswith("L4 ") for m in compare_runs(bundle_a, bundle_b).metrics)
+
     assert comp.has_env_drift is True
     assert any(d.field == "cpu_governor" for d in comp.env_drifts)
-    assert any("STREAM Triad" in m.metric for m in comp.metrics)
+    assert next(m.value_b for m in comp.metrics if "STREAM Triad" in m.metric) == 810.0
     rendered = render_comparison_terminal(comp)
     assert "cpu_governor" in rendered
 

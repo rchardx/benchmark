@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections import defaultdict
+from collections.abc import Callable, Iterable, Sequence
 from enum import IntEnum
 from typing import TYPE_CHECKING, Annotated, Any, Literal
 
@@ -18,7 +19,7 @@ from pydantic import (
 )
 
 if TYPE_CHECKING:
-    from bench.config.schemas import ModelSpec, StatisticalRigorConfig
+    from bench.config.schemas import ModelSpec, StatisticalRigorConfig, TrainPointSpec
 
 Severity = Literal["info", "warning", "critical"]
 RunStatus = Literal["healthy", "completed_with_warnings", "preflight_blocked", "failed"]
@@ -38,6 +39,14 @@ class ResultModel(BaseModel):
     """Typed result contract forbidding unknown fields while allowing stage assembly."""
 
     model_config = ConfigDict(extra="forbid")
+
+
+def unique_by[T, K](rows: Iterable[T], key: Callable[[T], K]) -> dict[K, T]:
+    """Keep only points with an unambiguous match, independent of measurement order."""
+    groups: dict[K, list[T]] = defaultdict(list)
+    for row in rows:
+        groups[key(row)].append(row)
+    return {k: group[0] for k, group in groups.items() if len(group) == 1}
 
 
 class TimingSummary(ResultModel):
@@ -618,19 +627,25 @@ class PredictedWorkloadPoint(ResultModel):
 InferencePhase = Literal["prefill", "decode"]
 
 
-def inference_key(
-    phase: InferencePhase,
-    batch: int,
-    length: int,
-    kv_dtype: str,
-    *,
-    gen_tokens: int = 1,
-    logits_to_keep: int = 1,
-    graph: bool = False,
-) -> str:
-    """A fixed single-replica inference regime, independent of weight precision."""
-    mode = "graph" if graph else "eager"
-    return f"{phase}_b{batch}_s{length}_kv{kv_dtype}_gen{gen_tokens}_keep{logits_to_keep}_{mode}"
+class InferencePoint(ResultModel, frozen=True):
+    """Inference settings shared by L3 predictions and L4 measurements."""
+
+    phase: InferencePhase
+    batch: int
+    length: int
+    kv_dtype: str
+    gen_tokens: int = 1
+    logits_to_keep: int = 1
+    graph: bool = False
+
+    @property
+    def key(self) -> str:
+        """Stable key in stored L3 predictions."""
+        mode = "graph" if self.graph else "eager"
+        return (
+            f"{self.phase}_b{self.batch}_s{self.length}_kv{self.kv_dtype}"
+            f"_gen{self.gen_tokens}_keep{self.logits_to_keep}_{mode}"
+        )
 
 
 class L3RooflineResult(ResultModel):
@@ -639,25 +654,15 @@ class L3RooflineResult(ResultModel):
     waterfalls: dict[str, WaterfallBuckets] = Field(default_factory=dict)
 
     def match_inference(self, row: InferRow) -> PredictedWorkloadPoint | None:
-        if row.adaptive or row.world_size != 1 or row.tp_degree != 1 or row.dp_replicas != 1:
+        if row.adaptive or row.parallelism != (1, 1, 1):
             return None
-        key = inference_key(
-            row.phase,
-            row.batch_size,
-            row.seq_or_context_len,
-            row.kv_dtype,
-            gen_tokens=row.gen_tokens,
-            logits_to_keep=row.logits_to_keep,
-            graph=row.cuda_graph_enabled,
-        )
-        return next(
-            (
-                p
-                for p in self.predictions
-                if p.workload_type == row.phase and p.dtype == row.dtype and p.key == key
-            ),
-            None,
-        )
+        key = row.point.key
+        matches = [
+            p
+            for p in self.predictions
+            if p.workload_type == row.phase and p.dtype == row.dtype and p.key == key
+        ]
+        return matches[0] if len(matches) == 1 else None
 
 
 # ============================================================================
@@ -687,6 +692,14 @@ class BatchRow(ResultModel):
     adaptive: bool = False
     peak_allocated_bytes: int | None = None
     batch_search: BatchSearch | None = None
+
+
+type TrainingStep = tuple[str, int, int, int]
+
+
+def training_step(dtype: str, point: TrainPointSpec | TrainRow) -> TrainingStep:
+    """Per-device work for both weak scaling and cross-run comparisons."""
+    return dtype, point.micro_batch_size, point.seq_len, point.grad_accum_steps
 
 
 class TrainRow(BatchRow):
@@ -757,6 +770,22 @@ class InferRow(BatchRow):
         return data
 
     @property
+    def point(self) -> InferencePoint:
+        return InferencePoint(
+            phase=self.phase,
+            batch=self.batch_size,
+            length=self.seq_or_context_len,
+            kv_dtype=self.kv_dtype,
+            gen_tokens=self.gen_tokens,
+            logits_to_keep=self.logits_to_keep,
+            graph=self.cuda_graph_enabled,
+        )
+
+    @property
+    def parallelism(self) -> tuple[int, int, int]:
+        return self.world_size, self.dp_replicas, self.tp_degree
+
+    @property
     def latency_metric(self) -> str:
         return "TTFT" if self.phase == "prefill" else "TPOT"
 
@@ -771,6 +800,11 @@ class L4LLMResult(ResultModel):
     model_id: str = "qwen3_1_7b"
     train_rows: list[TrainRow] = Field(default_factory=list)
     infer_rows: list[InferRow] = Field(default_factory=list)
+
+    @property
+    def waterfall_rows(self) -> dict[str, TrainRow]:
+        """A stored waterfall can describe only one measurement per training regime."""
+        return unique_by(self.train_rows, lambda row: row.regime_key)
 
     @property
     def best_training(self) -> TrainRow | None:

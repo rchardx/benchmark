@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
 from dataclasses import dataclass
 
-from bench.core.models import TrainRow, WaterfallBuckets
+from bench.core.models import WaterfallBuckets
 
 
 @dataclass(frozen=True)
@@ -100,8 +99,3 @@ def step_time_components(wf: WaterfallBuckets) -> list[StepTimeComponent]:
         )
     )
     return out
-
-
-def match_train_row(key: str, rows: Sequence[TrainRow]) -> TrainRow | None:
-    """Return the L4 training row for this exact waterfall regime."""
-    return next((row for row in rows if row.regime_key == key), None)
