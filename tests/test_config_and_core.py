@@ -106,14 +106,21 @@ def test_config_precedence(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> N
     micro = load_benchmark_config(suite="micro-only", environ={})
     assert micro.run_name == "auto"
     assert load_benchmark_config(config_path=path, environ=env) == micro
-    assert load_benchmark_config(suite="standard", environ=env) == load_benchmark_config(environ={})
+    standard = load_benchmark_config(environ={})
+    for suite in ("standard", "auto"):
+        assert load_benchmark_config(suite=suite, config_path=path, environ={}) == standard
+        assert load_benchmark_config(suite=suite, environ=env) == standard
     assert load_benchmark_config(dot_overrides=["suite=micro-full"], environ={}) == micro
 
     cfg = load_benchmark_config(
         config_path=path,
         fs_mounts=["/tmp"],
         dot_overrides=["workload.dtypes=[bf16]", "workload.stats.target_cv_pct=0.75"],
-        environ={"BENCH_WORKLOAD__SEED": "999", "BENCH_WORKLOAD__STATS__TARGET_CV_PCT": "3.0"},
+        environ={
+            "BENCH_WORKLOAD__SEED": "999",
+            "BENCH_WORKLOAD__STATS__TARGET_CV_PCT": "3.0",
+            "BENCH_workload": "{seed: 1}",
+        },
     )
     assert cfg.suite == "quick"
     assert cfg.workload.seed == 999

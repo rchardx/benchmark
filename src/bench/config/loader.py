@@ -93,7 +93,7 @@ def parse_dot_overrides(overrides: Sequence[str]) -> dict[str, Any]:
 def _extract_bench_env_overrides(environ: Mapping[str, str]) -> dict[str, Any]:
     """Apply parent mappings before their more specific BENCH_FIELD__SUBFIELD values."""
     merged: dict[str, Any] = {}
-    for key in sorted(environ):
+    for key in sorted(environ, key=lambda name: (name.count("__"), name)):
         if not key.startswith("BENCH_"):
             continue
         parts = key.removeprefix("BENCH_").split("__")
