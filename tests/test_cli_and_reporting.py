@@ -706,7 +706,15 @@ def test_orchestrator_full_export_and_offline_html_parquet(
     single.l1.interconnect = InterconnectP2PResult(
         host_to_device_pinned_gbps=55, device_to_host_pinned_gbps=54
     )
+    # Older bundles duplicated latency fields; only timing survives re-export.
+    legacy = json.loads((run_dir / "results.json").read_bytes())["l4"]
+    obsolete = {"ttft_p50_ms": 1, "ttft_p99_ms": 2, "tpot_p50_ms": 3, "tpot_p99_ms": 4}
+    for record in legacy["infer_rows"]:
+        record.update(obsolete)
+    single.l4.infer_rows = L4LLMResult.model_validate(legacy).infer_rows
     single_dir = export_run_bundle(single, out_dir)
+    exported = json.loads((single_dir / "results.json").read_bytes())["l4"]
+    assert exported["infer_rows"] == bundle.l4.model_dump(mode="json")["infer_rows"]
     digest = json.loads((single_dir / "agent_digest.json").read_bytes())
     assert digest["run_id"] == single.manifest.run_id
     assert digest["discovered_hardware"]["gpu_count"] == 1
@@ -772,13 +780,15 @@ def test_batch_search_preserves_presets_and_reports_observed_results(
         target_batch=None, tested_batches=[16], stop_reason="missing_baseline"
     )
     prefill, decode = l4.infer_rows
+    prefill.world_size = prefill.dp_replicas = 1
+    prefill.tokens_per_sec_node = prefill.tokens_per_sec_per_gpu
+    # The larger single-GPU decode wins per GPU but loses to DP8 on the node.
     for row, batch in ((prefill, 2), (decode, 384)):
-        row.world_size = row.dp_replicas = 1
-        row.tokens_per_sec_node = row.tokens_per_sec_per_gpu
         extra = row.model_copy()
+        extra.world_size = extra.dp_replicas = 1
         extra.batch_size = batch
         extra.adaptive = True
-        extra.tokens_per_sec_node = extra.tokens_per_sec_per_gpu = row.tokens_per_sec_node * 1.2
+        extra.tokens_per_sec_node = extra.tokens_per_sec_per_gpu = row.tokens_per_sec_per_gpu * 1.2
         extra.batch_search = BatchSearch(
             target_batch=batch * 2,
             tested_batches=[row.batch_size, batch],
@@ -829,10 +839,13 @@ def test_batch_search_preserves_presets_and_reports_observed_results(
     assert kpis["qwen3_train_peak"]["adaptive"] is False
     infer = kpis["qwen3_infer"]
     assert infer["prefill_ttft_ms"] == prefill.timing.p50_ms and not infer["prefill_adaptive"]
-    assert infer["decode_batch_size"] == 384 and infer["decode_adaptive"]
+    assert infer["decode_batch_size"] == decode.batch_size and not infer["decode_adaptive"]
+    assert infer["decode_tpot_ms"] == decode.timing.p50_ms
     cards = html.split('<div class="kpi-grid">')[1].split("<nav>")[0]
     assert "22.340 ms" in cards and "37.230 ms" not in cards
-    assert f"{infer['decode_tpot_ms']:.3f} ms" in cards and "B=384" in cards
+    assert "9.975 ms" in cards and "B=256" in cards
+    summary = html.split('id="tbl-l4-headline"')[1].split("</table>")[0]
+    assert "NVFP4 B=256" in summary and "TPOT 9.975 ms" in summary
     assert infer["decode_peak_scope"] == "best_observed"
     metrics = pq.read_table(run_dir / "metrics.parquet").to_pylist()
     assert [r["adaptive"] for r in metrics if r["category"] == "infer_decode"] == [False, True]
