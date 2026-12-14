@@ -328,7 +328,7 @@ def run_cpu_microbench(cfg: BenchmarkConfig, l0: L0ProbeResult) -> CpuMicroResul
     """Execute the L1 CPU empirical hardware ceiling microbenchmark suite."""
     phys_cores = max(1, l0.cpu.physical_cores)
     logical_cpus = max(phys_cores, l0.cpu.logical_cpus)
-    is_quick = cfg.suite in ("quick", "quick-health") or cfg.workload.stats.min_measure_ms <= 150.0
+    is_quick = cfg.quick_microbench
 
     cpu_ext = load_cpu_probe_extension()
 

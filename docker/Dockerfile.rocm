@@ -40,4 +40,4 @@ RUN uv pip install --no-build-isolation -e "." \
 RUN bench doctor --json
 
 ENTRYPOINT ["bench"]
-CMD ["run", "--suite", "standard", "--fs-mounts", "auto", "--yes"]
+CMD ["run", "--yes"]

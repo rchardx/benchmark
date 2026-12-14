@@ -1032,43 +1032,20 @@ def test_typer_cli_commands_and_exit_codes(tmp_path: Path, monkeypatch: pytest.M
     assert res_probe_ok.exit_code == int(ExitCode.HEALTHY)
     probe_data = json.loads(res_probe_ok.stdout)
     assert probe_data["l0"]["backend"] == "cuda"
-    probe_txt = render_probe_summary(
-        load_run_bundle(
-            export_run_bundle(
-                execute_benchmark_run(
-                    load_benchmark_config(
-                        suite="quick", output_dir=out_dir, run_name="probe_check"
-                    ),
-                    json_mode=True,
-                    runners=cli_main._TEST_STAGE_RUNNERS,
-                )[0],
-                out_dir,
-            )
-        ).l0
-    )
-    assert "gpu-node-07" in probe_txt
+    assert "gpu-node-07" in render_probe_summary(L0ProbeResult.model_validate(probe_data["l0"]))
 
-    res_run_ok = runner.invoke(
-        cli_main.app,
-        [
-            "run",
-            "--suite",
-            "quick",
-            "--output-dir",
-            str(out_dir),
-            "--run-name",
-            "healthy_node",
-            "--ref",
-            "nvidia_b300_sxm",
-            "--yes",
-            "--json",
-        ],
+    config = tmp_path / "config.toml"
+    config.write_text(
+        'suite = "quick"\nrun_name = "healthy_node"\n'
+        f'output_dir = "{out_dir}"\nreference_card = "nvidia_b300_sxm"\n'
     )
+    res_run_ok = runner.invoke(cli_main.app, ["run", "-c", str(config), "--yes", "--json"])
     assert res_run_ok.exit_code == int(ExitCode.HEALTHY)
     run_ok_json = json.loads(res_run_ok.stdout)
     assert run_ok_json["scratch_cleaned"] is True
     assert "reference_comparison" in run_ok_json
     healthy_dir = Path(run_ok_json["run_dir"])
+    assert healthy_dir.parent == out_dir and "healthy_node" in healthy_dir.name
 
     # 3. Warning run -> exit code 2
     monkeypatch.setattr(

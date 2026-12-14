@@ -166,6 +166,25 @@ uv run bench compare runs/latest/ --ref nvidia_b300_sxm
 uv run bench report runs/latest/
 ```
 
+## Configuration
+
+`bench run` and `bench probe` resolve settings in increasing order of priority.
+Schema defaults come first, followed by the selected suite, a YAML or TOML
+`--config` file, `BENCH_*` environment variables, explicit flags, and finally
+`-o` overrides. The winning `suite` selects both stages and timing defaults.
+Omitting the suite or selecting `auto` defaults to `standard`.
+
+```bash
+BENCH_SUITE=micro-only BENCH_WORKLOAD__STATS__TARGET_CV_PCT=0.75 \
+  uv run bench run -o workload.seed=42 --yes
+```
+
+L0 discovery always runs. Select visible GPUs before starting the process.
+Use `execution.inject_comm_env` for environment variables passed to local
+distributed workers and collective tools. In Python, use
+`load_benchmark_config()` to resolve configuration sources.
+`BenchmarkConfig` validates only the values passed to it.
+
 ## Output Artifact Bundle
 
 | Artifact | Purpose |

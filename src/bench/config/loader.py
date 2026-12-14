@@ -11,6 +11,7 @@ from typing import Any, Literal
 import yaml
 
 from bench.config.schemas import (
+    DEFAULT_SUITE,
     BenchmarkConfig,
     ModelSpec,
     ReferenceCardSpec,
@@ -69,57 +70,43 @@ def deep_merge(base: Mapping[str, Any], override: Mapping[str, Any]) -> dict[str
     return result
 
 
-def parse_dot_overrides(overrides: Sequence[str]) -> dict[str, Any]:
-    """Parse CLI `-o key.subkey=value` strings into a nested dictionary using YAML value typing.
+def _set_override(target: dict[str, Any], parts: list[str], value: Any) -> None:
+    for key in parts[:-1]:
+        if not isinstance(target.get(key), dict):
+            target[key] = {}
+        target = target[key]
+    target[parts[-1]] = value
 
-    Examples:
-        `["workload.dtypes=[bf16,fp8_e4m3]", "workload.stats.target_cv_pct=0.5"]`
-    """
+
+def parse_dot_overrides(overrides: Sequence[str]) -> dict[str, Any]:
+    """Parse ordered CLI `-o key.subkey=value` overrides using YAML value typing."""
     merged: dict[str, Any] = {}
     for item in overrides:
-        if "=" not in item:
+        key, sep, value = item.partition("=")
+        parts = [part.strip() for part in key.split(".")]
+        if not sep or not all(parts):
             raise ValueError(f"Invalid override '{item}': expected 'dotted.key=value'")
-        raw_key, raw_val = item.split("=", 1)
-        parts = [p.strip() for p in raw_key.strip().split(".") if p.strip()]
-        if not parts:
-            raise ValueError(f"Invalid empty key in override '{item}'")
-        parsed_val = yaml.safe_load(raw_val)
-        cursor: dict[str, Any] = merged
-        for part in parts[:-1]:
-            nxt = cursor.get(part)
-            if not isinstance(nxt, dict):
-                nxt = {}
-                cursor[part] = nxt
-            cursor = nxt
-        cursor[parts[-1]] = parsed_val
+        _set_override(merged, parts, yaml.safe_load(value))
     return merged
 
 
-def _extract_bench_env_overrides(environ: Mapping[str, str] | None = None) -> dict[str, Any]:
-    """Parse `BENCH_<FIELD>` / `BENCH_<NESTED>__<FIELD>` environment variables via YAML typing."""
-    env_map = environ if environ is not None else os.environ
-    prefix = "BENCH_"
-    # Ignore unrelated internal runtime env vars that are not BenchmarkConfig fields:
-    ignored = {"BENCH_OFFLINE", "BENCH_BUILD_NATIVE"}
-    out: dict[str, Any] = {}
-    top_fields = set(BenchmarkConfig.model_fields.keys())
-    for raw_k, raw_v in env_map.items():
-        if not raw_k.startswith(prefix) or raw_k in ignored:
+def _extract_bench_env_overrides(environ: Mapping[str, str]) -> dict[str, Any]:
+    """Apply parent mappings before their more specific BENCH_FIELD__SUBFIELD values."""
+    merged: dict[str, Any] = {}
+    for key in sorted(environ, key=lambda name: (name.count("__"), name)):
+        if not key.startswith("BENCH_"):
             continue
-        stripped = raw_k[len(prefix) :].lower()
-        parts = [p for p in stripped.split("__") if p]
-        if not parts or parts[0] not in top_fields:
+        parts = key.removeprefix("BENCH_").split("__")
+        if parts[0].lower() not in BenchmarkConfig.model_fields:
             continue
-        parsed_val = yaml.safe_load(raw_v)
-        cursor = out
-        for part in parts[:-1]:
-            nxt = cursor.get(part)
-            if not isinstance(nxt, dict):
-                nxt = {}
-                cursor[part] = nxt
-            cursor = nxt
-        cursor[parts[-1]] = parsed_val
-    return out
+        path = [part.lower() for part in parts]
+        raw = environ[key]
+        if path[:2] == ["execution", "inject_comm_env"] and len(parts) == 3:
+            path[-1] = parts[-1]
+            _set_override(merged, path, raw)
+        else:
+            _set_override(merged, path, yaml.safe_load(raw))
+    return merged
 
 
 def _resolve_preset_file(subdir: str, id_or_path: str | Path) -> Path:
@@ -145,10 +132,10 @@ def load_model_spec(model_id_or_path: str | Path = "qwen3_1_7b") -> ModelSpec:
     return ModelSpec.model_validate(load_structured_file(path))
 
 
-def load_suite_preset(suite_id_or_path: str | Path = "standard") -> SuitePreset:
+def load_suite_preset(suite_id_or_path: str | Path = DEFAULT_SUITE) -> SuitePreset:
     """Load a benchmark suite preset (`quick`, `standard`, `micro-only`, `burn-in`, or alias/file)."""
-    key = str(suite_id_or_path)
-    resolved_key: str | Path = SUITE_ALIASES.get(key, suite_id_or_path)
+    key = str(suite_id_or_path).strip()
+    resolved_key = DEFAULT_SUITE if key.lower() == "auto" else SUITE_ALIASES.get(key, key)
     path = _resolve_preset_file("suites", resolved_key)
     return SuitePreset.model_validate(load_structured_file(path))
 
@@ -173,7 +160,7 @@ def list_reference_cards() -> list[str]:
 
 def load_benchmark_config(
     *,
-    suite: str = "standard",
+    suite: str | None = None,
     config_path: Path | str | None = None,
     dot_overrides: Sequence[str] = (),
     fs_mounts: Sequence[str] | Literal["auto"] | None = None,
@@ -182,52 +169,29 @@ def load_benchmark_config(
     run_name: str | None = None,
     environ: Mapping[str, str] | None = None,
 ) -> BenchmarkConfig:
-    """Resolve `BenchmarkConfig` across 5 deterministic precedence layers (no Hydra cwd side-effects):
-
-    1. Schema defaults
-    2. Suite preset (`configs/suites/<suite>.yaml`)
-    3. Optional user YAML/TOML file (`config_path`)
-    4. `BENCH__*` environment variables
-    5. Explicit CLI flags & `-o dotted.key=val` overrides
-    """
-    effective_suite = suite
-    user_file_data: dict[str, Any] = {}
-    if config_path is not None:
-        user_file_data = load_structured_file(Path(config_path))
-        if suite == "standard" and "suite" in user_file_data:
-            effective_suite = str(user_file_data["suite"])
-
-    suite_preset = load_suite_preset(effective_suite)
-    merged: dict[str, Any] = {
-        "suite": suite_preset.suite_id,
-        "stages": suite_preset.stages.model_dump(mode="python"),
+    """Select the final suite, then overlay file, environment, flags and dotted overrides."""
+    file_data = load_structured_file(Path(config_path)) if config_path is not None else {}
+    env = _extract_bench_env_overrides(os.environ if environ is None else environ)
+    overrides = deep_merge(file_data, env)
+    flags = {
+        "suite": suite,
+        "reference_card": reference_card,
+        "output_dir": output_dir,
+        "run_name": run_name,
     }
-    if suite_preset.stats_overrides:
-        merged["workload"] = {"stats": dict(suite_preset.stats_overrides)}
-
-    if user_file_data:
-        merged = deep_merge(merged, user_file_data)
-
-    env_data = _extract_bench_env_overrides(environ)
-    if env_data:
-        merged = deep_merge(merged, env_data)
-
+    overrides.update({key: value for key, value in flags.items() if value is not None})
     if fs_mounts is not None:
-        mounts_val: Any = "auto" if fs_mounts == "auto" else tuple(fs_mounts)
-        merged = deep_merge(
-            merged,
-            {"stages": {"l1_micro": {"filesystem": {"mounts": mounts_val}}}},
+        overrides = deep_merge(
+            overrides, {"stages": {"l1_micro": {"filesystem": {"mounts": fs_mounts}}}}
         )
-    if reference_card is not None:
-        merged["reference_card"] = reference_card
-    if output_dir is not None:
-        merged["output_dir"] = Path(output_dir)
-    if run_name is not None:
-        merged["run_name"] = run_name
+    overrides = deep_merge(overrides, parse_dot_overrides(dot_overrides))
 
-    if dot_overrides:
-        merged = deep_merge(merged, parse_dot_overrides(dot_overrides))
-
-    cfg = BenchmarkConfig.model_validate(merged)
+    preset = load_suite_preset(overrides.pop("suite", DEFAULT_SUITE))
+    defaults = {
+        "suite": preset.suite_id,
+        "stages": preset.stages.model_dump(),
+        "workload": {"stats": preset.stats_overrides},
+    }
+    cfg = BenchmarkConfig.model_validate(deep_merge(defaults, overrides))
     cfg.enforce_offline_env()
     return cfg

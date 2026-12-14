@@ -6,9 +6,10 @@ import json
 import shutil
 import sys
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 import typer
+import yaml
 from pydantic import ValidationError
 from rich.console import Console
 
@@ -46,7 +47,7 @@ app = typer.Typer(
 _TEST_STAGE_RUNNERS: StageRunners | None = None
 
 
-def _parse_mounts_arg(fs_mounts: str | None) -> tuple[str, ...] | str | None:
+def _parse_mounts_arg(fs_mounts: str | None) -> tuple[str, ...] | Literal["auto"] | None:
     if fs_mounts is None:
         return None
     cleaned = fs_mounts.strip()
@@ -81,9 +82,9 @@ def main_callback(
 @app.command("probe")
 def probe_cmd(
     fs_mounts: Annotated[
-        str,
+        str | None,
         typer.Option("--fs-mounts", help="Target mountpoints ('auto' or comma-separated paths)."),
-    ] = "auto",
+    ] = None,
     config_path: Annotated[
         Path | None,
         typer.Option("--config", "-c", help="Optional YAML/TOML configuration file."),
@@ -102,12 +103,11 @@ def probe_cmd(
     out_console = Console()
     try:
         cfg = load_benchmark_config(
-            suite="quick",
             config_path=config_path,
             dot_overrides=overrides or (),
-            fs_mounts=_parse_mounts_arg(fs_mounts),  # type: ignore[arg-type]
+            fs_mounts=_parse_mounts_arg(fs_mounts),
         )
-    except (FileNotFoundError, TypeError, ValueError, ValidationError) as exc:
+    except (OSError, TypeError, ValueError, yaml.YAMLError) as exc:
         if json_mode:
             typer.echo(
                 json.dumps({"error": str(exc), "exit_code": int(ExitCode.PREFLIGHT_BLOCKED)})
@@ -213,13 +213,13 @@ def doctor_cmd(
 @app.command("run")
 def run_cmd(
     suite: Annotated[
-        str,
+        str | None,
         typer.Option(
             "--suite",
             "-s",
             help="Suite preset ('quick', 'standard', 'micro-only', 'burn-in', or 'auto').",
         ),
-    ] = "standard",
+    ] = None,
     config_path: Annotated[
         Path | None,
         typer.Option("--config", "-c", help="Optional YAML/TOML configuration file."),
@@ -241,13 +241,13 @@ def run_cmd(
         ),
     ] = None,
     output_dir: Annotated[
-        Path,
+        Path | None,
         typer.Option("--output-dir", help="Root directory for immutable run output bundles."),
-    ] = Path("./runs"),
+    ] = None,
     run_name: Annotated[
-        str,
+        str | None,
         typer.Option("--run-name", help="Custom run identifier tag ('auto' uses hostname)."),
-    ] = "auto",
+    ] = None,
     yes: Annotated[
         bool,
         typer.Option("--yes", "-y", help="Non-interactive autonomous execution mode."),
@@ -261,20 +261,19 @@ def run_cmd(
     _ = yes  # Non-interactive execution is always safe; flag accepted for agent ergonomics.
     err_console = Console(stderr=True)
     out_console = Console()
-    effective_suite = "standard" if suite.strip().lower() == "auto" else suite.strip()
 
     try:
         cfg = load_benchmark_config(
-            suite=effective_suite,
+            suite=suite,
             config_path=config_path,
             dot_overrides=overrides or (),
-            fs_mounts=_parse_mounts_arg(fs_mounts),  # type: ignore[arg-type]
+            fs_mounts=_parse_mounts_arg(fs_mounts),
             reference_card=ref,
             output_dir=output_dir,
             run_name=run_name,
         )
-        ref_card = load_reference_card(ref) if ref else None
-    except (FileNotFoundError, TypeError, ValueError, ValidationError) as exc:
+        ref_card = load_reference_card(cfg.reference_card) if cfg.reference_card else None
+    except (OSError, TypeError, ValueError, yaml.YAMLError) as exc:
         if json_mode:
             typer.echo(
                 json.dumps({"error": str(exc), "exit_code": int(ExitCode.PREFLIGHT_BLOCKED)})
