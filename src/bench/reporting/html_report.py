@@ -156,21 +156,13 @@ def infer_roofline_point(row: InferRow, spec: ModelSpec) -> tuple[float, float]:
             row.seq_or_context_len, logits_to_keep=row.logits_to_keep
         )
         bytes_moved: float = weights + toks * kv_tok
-        t_ms = row.ttft_p50_ms or row.timing.p50_ms
     else:
         work, kv_reads = spec.decode_work_per_request(
             row.seq_or_context_len, row.gen_tokens, row.kv_dtype
         )
         flops = row.batch_size * work
         bytes_moved = weights + row.batch_size * kv_reads
-        t_ms = row.tpot_p50_ms or row.timing.p50_ms
-    return flops / bytes_moved, flops / (t_ms * 1e-3) / 1e12
-
-
-def _infer_eff(row: InferRow) -> tuple[str, float | None]:
-    if row.phase == "prefill":
-        return "Emp-MFU", row.empirical_mfu_pct
-    return "Emp-BWU", row.empirical_bwu_pct
+    return flops / bytes_moved, flops / (row.timing.p50_ms * 1e-3) / 1e12
 
 
 def _train_label(row: TrainRow) -> str:
@@ -335,15 +327,14 @@ def build_roofline_figure(bundle: BenchmarkRunBundle) -> go.Figure:
     for (phase, dtype), pts in star_groups.items():
         customdata = []
         for row, ai, tf in pts:
-            eff_name, eff = _infer_eff(row)
-            lat = row.ttft_p50_ms if phase == "prefill" else row.tpot_p50_ms
+            eff_name, eff = row.empirical_efficiency
             customdata.append(
                 [
                     f"{phase.capitalize()} B={row.batch_size} S={row.seq_or_context_len} ({batch_kind(row)})",
                     row.dtype,
                     ai,
                     tf,
-                    lat or row.timing.p50_ms,
+                    row.timing.p50_ms,
                     f"{eff_name} {_fmt(eff, '.1f', '%')}",
                 ]
             )
@@ -561,10 +552,10 @@ def build_decode_pareto_figure(bundle: BenchmarkRunBundle) -> go.Figure:
     for r in rows:
         by_dt.setdefault(r.dtype, []).append(r)
     for dt, members in by_dt.items():
-        members = sorted(members, key=lambda r: r.tpot_p50_ms or r.timing.p50_ms)
+        members = sorted(members, key=lambda r: r.timing.p50_ms)
         fig.add_trace(
             go.Scatter(
-                x=[r.tpot_p50_ms or r.timing.p50_ms for r in members],
+                x=[r.timing.p50_ms for r in members],
                 y=[r.tokens_per_sec_node for r in members],
                 mode="lines+markers",
                 name=f"Decode {dt.upper()}",
@@ -951,33 +942,30 @@ def _kpi_cards(bundle: BenchmarkRunBundle) -> str:
     else:
         cards.append(("Filesystem", "n/a", "Not measured"))
 
-    train = l4.train_rows if l4 is not None else []
-    if train:
-        best = max(train, key=lambda r: r.tokens_per_sec_per_gpu)
+    best = l4.best_training if l4 else None
+    if best is not None:
         cards.append(
             (
-                "Qwen3-1.7B Training",
-                f"{best.tokens_per_sec_per_gpu:,.0f} tok/s/GPU",
-                f"Emp-MFU {_fmt(best.empirical_mfu_pct, '.1f', '%')} · {_train_label(best)}",
+                "Training · best observed",
+                f"{best.tokens_per_sec_node:,.0f} tok/s (node)",
+                f"{best.tokens_per_sec_per_gpu:,.0f} tok/s/GPU · Emp-MFU {_fmt(best.empirical_mfu_pct, '.1f', '%')} · {_train_label(best)}",
             )
         )
     else:
-        cards.append(("Qwen3-1.7B Training", "n/a", "L4 training not run"))
+        cards.append(("Training", "n/a", "L4 training not run"))
 
-    infer = l4.infer_rows if l4 is not None else []
-    for phase, title in (("prefill", "Prefill TTFT"), ("decode", "Decode TPOT")):
-        rows = [r for r in infer if r.phase == phase]
-        if not rows:
-            cards.append((title, "n/a", "Not run"))
+    for title, pick in (
+        ("Prefill TTFT · longest fixed sequence", l4.headline_inference("prefill") if l4 else None),
+        ("Decode TPOT · best node throughput", l4.headline_inference("decode") if l4 else None),
+    ):
+        if pick is None:
+            cards.append((title, "n/a", "No matching measurement"))
             continue
-        pref = [r for r in rows if r.dtype == "bf16"] or rows
-        pick = max(pref, key=lambda r: (r.seq_or_context_len, r.batch_size))
-        lat = (pick.ttft_p50_ms if phase == "prefill" else pick.tpot_p50_ms) or pick.timing.p50_ms
-        eff_name, eff = _infer_eff(pick)
+        eff_name, eff = pick.empirical_efficiency
         cards.append(
             (
                 title,
-                f"{lat:.2f} ms",
+                f"{pick.timing.p50_ms:.3f} ms",
                 f"{eff_name} {_fmt(eff, '.1f', '%')} · {pick.dtype.upper()} B={pick.batch_size} S={pick.seq_or_context_len} ({batch_kind(pick)})",
             )
         )
@@ -1213,20 +1201,17 @@ def _l4_headline_table(bundle: BenchmarkRunBundle) -> str:
                     _pct_bar(r.empirical_mfu_pct),
                 ]
             )
-        best: dict[tuple[str, str], InferRow] = {}
-        for ir in bundle.l4.infer_rows:
-            key = (ir.phase, ir.dtype)
-            if key not in best or ir.tokens_per_sec_node > best[key].tokens_per_sec_node:
-                best[key] = ir
-        for (phase, _), ir in best.items():
-            lat = (ir.ttft_p50_ms if phase == "prefill" else ir.tpot_p50_ms) or ir.timing.p50_ms
-            _, eff = _infer_eff(ir)
+        for phase, dtype in dict.fromkeys((r.phase, r.dtype) for r in bundle.l4.infer_rows):
+            ir = bundle.l4.headline_inference(phase, dtype)
+            if ir is None:
+                continue
+            _, eff = ir.empirical_efficiency
             rows.append(
                 [
                     phase.capitalize(),
                     f"{ir.dtype.upper()} B={ir.batch_size} S={ir.seq_or_context_len} ({batch_kind(ir)})",
                     "n/a",
-                    f"{'TTFT' if phase == 'prefill' else 'TPOT'} {lat:.2f} ms",
+                    f"{ir.latency_metric} {ir.timing.p50_ms:.3f} ms",
                     f"{ir.timing.cv_pct:.2f}%",
                     f"{ir.tokens_per_sec_node:,.0f} tok/s (node)",
                     _pct_bar(eff),
@@ -1547,8 +1532,7 @@ def _workload_tables(bundle: BenchmarkRunBundle) -> str:
     ]
     infer_rows = []
     for r in bundle.l4.infer_rows:
-        lat = r.ttft_p50_ms if r.phase == "prefill" else r.tpot_p50_ms
-        eff_name, eff = _infer_eff(r)
+        eff_name, eff = r.empirical_efficiency
         infer_rows.append(
             [
                 r.phase,
@@ -1560,7 +1544,6 @@ def _workload_tables(bundle: BenchmarkRunBundle) -> str:
                 f"{r.timing.p95_ms:.3f}",
                 f"{r.timing.p99_ms:.3f}",
                 f"{r.timing.cv_pct:.2f}%",
-                f"{'TTFT' if r.phase == 'prefill' else 'TPOT'} {_fmt(lat, '.2f', ' ms')}",
                 f"{r.tokens_per_sec_per_gpu:,.0f}",
                 f"{r.tokens_per_sec_per_user:,.1f}",
                 inference_prediction(bundle.l3, r),
@@ -1602,11 +1585,10 @@ def _workload_tables(bundle: BenchmarkRunBundle) -> str:
                 "B / S",
                 "Batch search",
                 "Graph",
-                "p50 (ms)",
+                "TTFT / TPOT p50 (ms)",
                 "p95 (ms)",
                 "p99 (ms)",
                 "CV",
-                "Latency",
                 "Tok/s/GPU",
                 "Tok/s/User",
                 "L3 / Error",

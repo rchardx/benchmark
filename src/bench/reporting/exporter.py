@@ -20,7 +20,6 @@ from bench.core.models import (
     L2OpResult,
     L3RooflineResult,
     L4LLMResult,
-    RunStatus,
     TelemetrySample,
     TimingSummary,
 )
@@ -76,8 +75,8 @@ def build_headline_kpis(
             ov.label[:28]: round(ov.overlap_efficiency_pct, 1) for ov in l2.comm_overlaps[:3]
         }
     if l4 is not None:
-        if l4.train_rows:
-            best_tr = max(l4.train_rows, key=lambda r: r.tokens_per_sec_node)
+        best_tr = l4.best_training
+        if best_tr is not None:
             # Legacy "peak" keys denote the best observation, not proof of saturation.
             kpis["qwen3_train_peak"] = {
                 "scope": "best_observed",
@@ -100,18 +99,16 @@ def build_headline_kpis(
                 else None,
             }
         if l4.infer_rows:
-            prefills = [r for r in l4.infer_rows if r.phase == "prefill" and not r.adaptive]
-            decodes = [r for r in l4.infer_rows if r.phase == "decode"]
             infer_kpi: dict[str, Any] = {}
-            if prefills:
-                pf = max(prefills, key=lambda r: (r.seq_or_context_len, r.batch_size))
+            pf = l4.headline_inference("prefill")
+            if pf is not None:
                 infer_kpi["prefill_batch_size"] = pf.batch_size
                 infer_kpi["prefill_dtype"] = pf.dtype
                 infer_kpi["prefill_seq_len"] = pf.seq_or_context_len
                 infer_kpi["prefill_adaptive"] = pf.adaptive
-                infer_kpi["prefill_ttft_ms"] = round(pf.ttft_p50_ms or pf.timing.p50_ms, 2)
-            if decodes:
-                best_dec = max(decodes, key=lambda r: r.tokens_per_sec_node)
+                infer_kpi["prefill_ttft_ms"] = round(pf.timing.p50_ms, 2)
+            best_dec = l4.headline_inference("decode")
+            if best_dec is not None:
                 infer_kpi["decode_peak_scope"] = "best_observed"
                 infer_kpi["decode_batch_size"] = best_dec.batch_size
                 infer_kpi["decode_dtype"] = best_dec.dtype
@@ -119,9 +116,7 @@ def build_headline_kpis(
                 infer_kpi["decode_cv_pct"] = round(best_dec.timing.cv_pct, 2)
                 infer_kpi["decode_adaptive"] = best_dec.adaptive
                 infer_kpi["decode_peak_node_tok_s"] = round(best_dec.tokens_per_sec_node, 1)
-                infer_kpi["decode_tpot_ms"] = round(
-                    best_dec.tpot_p50_ms or best_dec.timing.p50_ms, 3
-                )
+                infer_kpi["decode_tpot_ms"] = round(best_dec.timing.p50_ms, 3)
                 if best_dec.empirical_bwu_pct is not None:
                     infer_kpi["decode_emp_bwu_pct"] = round(best_dec.empirical_bwu_pct, 1)
             kpis["qwen3_infer"] = infer_kpi
@@ -333,7 +328,7 @@ def _write_metrics_parquet(bundle: BenchmarkRunBundle, path: Path) -> None:
             )
         for ir in bundle.l4.infer_rows:
             prediction = bundle.l3.match_inference(ir) if bundle.l3 else None
-            eff = ir.empirical_mfu_pct if ir.phase == "prefill" else ir.empirical_bwu_pct
+            _, eff = ir.empirical_efficiency
             rows.append(
                 {
                     "run_id": run_id,
@@ -357,7 +352,7 @@ def _write_metrics_parquet(bundle: BenchmarkRunBundle, path: Path) -> None:
                     "peak_allocated_bytes": ir.peak_allocated_bytes,
                     "throughput": float(ir.tokens_per_sec_node),
                     "unit": "tok/s",
-                    "efficiency_pct": float(eff) if eff is not None else None,
+                    "efficiency_pct": eff,
                 }
             )
 
@@ -450,7 +445,18 @@ def export_run_bundle(
         "metrics_parquet": str(run_dir / "metrics.parquet"),
         "telemetry_parquet": str(run_dir / "telemetry.parquet"),
     }
-    bundle.digest.artifacts = artifact_map
+    # A shallow copy of a run may still share its source digest.
+    bundle.digest = bundle.digest.model_copy(
+        update={
+            "run_id": bundle.manifest.run_id,
+            "discovered_hardware": build_discovered_hardware_summary(bundle.l0),
+            "headline_kpis": build_headline_kpis(
+                l1=bundle.l1, l2=bundle.l2, l3=bundle.l3, l4=bundle.l4
+            ),
+            "anomalies": bundle.anomalies,
+            "artifacts": artifact_map,
+        }
+    )
 
     (run_dir / "summary.md").write_text(generate_markdown_report(bundle), encoding="utf-8")
     (run_dir / "report.html").write_text(generate_html_report(bundle), encoding="utf-8")
@@ -488,32 +494,3 @@ def export_run_bundle(
 
     _update_latest_symlink(out_root, run_dir)
     return run_dir
-
-
-def make_agent_digest(
-    *,
-    run_id: str,
-    status: RunStatus,
-    exit_code: int,
-    duration_seconds: float,
-    scratch_cleaned: bool,
-    residual_scratch_bytes: int,
-    l0: L0ProbeResult,
-    l1: L1MicroResult | None,
-    l2: L2OpResult | None,
-    l3: L3RooflineResult | None,
-    l4: L4LLMResult | None,
-    anomalies: list[Anomaly],
-) -> AgentDigest:
-    """Assemble a canonical `AgentDigest` from completed stage outputs."""
-    return AgentDigest(
-        run_id=run_id,
-        status=status,
-        exit_code=exit_code,
-        duration_seconds=round(duration_seconds, 3),
-        scratch_cleaned=scratch_cleaned,
-        residual_scratch_bytes=residual_scratch_bytes,
-        discovered_hardware=build_discovered_hardware_summary(l0),
-        headline_kpis=build_headline_kpis(l1=l1, l2=l2, l3=l3, l4=l4),
-        anomalies=anomalies,
-    )

@@ -259,9 +259,7 @@ def _benchmark_decode_point(
         per_token_samples_ms,
         warmup_iters=min(8, gen_tokens) if graph_captured else min(3, stats.warmup_iters),
     )
-    tpot_p50_ms = timing.p50_ms
-    tpot_p99_ms = timing.p99_ms
-    tpot_s = max(tpot_p50_ms * 1e-3, 1e-12)
+    tpot_s = max(timing.p50_ms * 1e-3, 1e-12)
 
     tok_s_user = 1.0 / tpot_s
     tok_s_gpu = batch / tpot_s
@@ -288,10 +286,6 @@ def _benchmark_decode_point(
         cuda_graph_enabled=graph_captured,
         logits_to_keep=1,
         timing=timing,
-        ttft_p50_ms=None,
-        ttft_p99_ms=None,
-        tpot_p50_ms=tpot_p50_ms,
-        tpot_p99_ms=tpot_p99_ms,
         tokens_per_sec_per_gpu=tok_s_gpu,
         tokens_per_sec_per_user=tok_s_user,
         tokens_per_sec_node=tok_s_gpu,
@@ -432,10 +426,6 @@ def _run_inference_dtype(
             cuda_graph_enabled=False,
             logits_to_keep=logits_to_keep,
             timing=pf_timing,
-            ttft_p50_ms=pf_timing.p50_ms,
-            ttft_p99_ms=pf_timing.p99_ms,
-            tpot_p50_ms=None,
-            tpot_p99_ms=None,
             tokens_per_sec_per_gpu=pf_tok_s_gpu,
             tokens_per_sec_per_user=pf_tok_s_user,
             tokens_per_sec_node=pf_tok_s_gpu,

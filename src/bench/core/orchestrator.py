@@ -12,10 +12,17 @@ from typing import Any
 from rich.console import Console
 
 from bench.config import BenchmarkConfig, load_model_spec
-from bench.core.models import Anomaly, BenchmarkRunBundle, ExitCode, RunManifest, RunStatus
+from bench.core.models import (
+    AgentDigest,
+    Anomaly,
+    BenchmarkRunBundle,
+    ExitCode,
+    RunManifest,
+    RunStatus,
+)
 from bench.core.scratch import ScratchManager
 from bench.probe import TelemetrySampler, probe_and_resolve
-from bench.reporting.exporter import export_run_bundle, make_agent_digest
+from bench.reporting.exporter import export_run_bundle
 from bench.reporting.terminal import render_run_dashboard
 
 
@@ -147,20 +154,6 @@ def execute_benchmark_run(
         fingerprint=l0.fingerprint,
         preflight_warnings=l0.autoscale_notes,
     )
-    digest = make_agent_digest(
-        run_id=run_id,
-        status=status,
-        exit_code=exit_code,
-        duration_seconds=duration_s,
-        scratch_cleaned=scratch_cleaned,
-        residual_scratch_bytes=residual_bytes,
-        l0=l0,
-        l1=l1,
-        l2=l2,
-        l3=l3,
-        l4=l4,
-        anomalies=deduped_anomalies,
-    )
     bundle = BenchmarkRunBundle(
         manifest=manifest,
         l0=l0,
@@ -170,7 +163,14 @@ def execute_benchmark_run(
         l4=l4,
         telemetry=sampler.samples,
         anomalies=deduped_anomalies,
-        digest=digest,
+        digest=AgentDigest(
+            run_id=run_id,
+            status=status,
+            exit_code=exit_code,
+            duration_seconds=round(duration_s, 3),
+            scratch_cleaned=scratch_cleaned,
+            residual_scratch_bytes=residual_bytes,
+        ),
     )
 
     _log_event(

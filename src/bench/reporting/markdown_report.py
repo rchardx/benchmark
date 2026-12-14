@@ -393,15 +393,9 @@ def generate_markdown_report(bundle: BenchmarkRunBundle) -> str:
                 ]
             )
             for ir in bundle.l4.infer_rows:
-                p50 = ir.ttft_p50_ms if ir.phase == "prefill" else ir.tpot_p50_ms
-                p99 = ir.ttft_p99_ms if ir.phase == "prefill" else ir.tpot_p99_ms
-                eff = (
-                    f"**{_fmt(ir.empirical_mfu_pct, '.1f', '%')}** Emp-MFU"
-                    if ir.phase == "prefill"
-                    else f"**{_fmt(ir.empirical_bwu_pct, '.1f', '%')}** Emp-BWU"
-                )
+                name, eff = ir.empirical_efficiency
                 lines.append(
-                    f"| `{ir.phase}` | `{ir.dtype}` (`{ir.kv_dtype}`) | `B={ir.batch_size}, S={ir.seq_or_context_len}` {batch_label(ir)} | **{p50 or ir.timing.p50_ms:.2f}** / {p99 or ir.timing.p99_ms:.2f} ms | {ir.timing.cv_pct:.2f}% | {inference_prediction(bundle.l3, ir)} | **{ir.tokens_per_sec_per_gpu:,.1f}** | **{ir.tokens_per_sec_node:,.1f}** | {eff} |"
+                    f"| `{ir.phase}` | `{ir.dtype}` (`{ir.kv_dtype}`) | `B={ir.batch_size}, S={ir.seq_or_context_len}` {batch_label(ir)} | **{ir.timing.p50_ms:.2f}** / {ir.timing.p99_ms:.2f} ms | {ir.timing.cv_pct:.2f}% | {inference_prediction(bundle.l3, ir)} | **{ir.tokens_per_sec_per_gpu:,.1f}** | **{ir.tokens_per_sec_node:,.1f}** | **{_fmt(eff, '.1f', '%')}** {name} |"
                 )
 
     if bundle.l3 is not None and (bundle.l3.ridge_points or bundle.l3.waterfalls):

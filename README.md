@@ -218,6 +218,16 @@ Enabled measurements run in order from L1 to L2 to L4. L3 runs once after
 measurement. Its `L3_roofline` events record the phase as `prediction` when L4
 is disabled or `closed_loop` when comparing predictions with L4 measurements.
 
+The HTML cards and agent digest select training and decode rows by the
+highest observed **node** throughput. Decode TPOT comes from that same row.
+Prefill TTFT uses the longest fixed sequence, then the largest fixed batch
+at that length. The HTML summary applies the same inference rules within
+each precision. The workload tables include all measured points.
+
+In `results.json`, read the percentiles in `l4.infer_rows[].timing` as TTFT
+for prefill and TPOT for decode. For example, `timing.p50_ms` is the median
+in milliseconds.
+
 In `results.json`, `l2.ops[].shape` holds named positive dimensions. For example,
 `{"M": 4096, "K": 2048, "N": 12288}` describes a GEMM. Reports derive their
 labels from these values. L3 scales training GEMMs across token counts only
