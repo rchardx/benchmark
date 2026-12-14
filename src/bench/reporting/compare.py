@@ -123,7 +123,20 @@ def _compare_l1(rows: list[MetricDiffRow], a: L1MicroResult, b: L1MicroResult) -
         ):
             label = f"L1 {cr.collective} ({cr.ranks} ranks, {cr.size_bytes} B) busbw"
             _add_diff(rows, label, "GB/s", cr.busbw_gbps, base.busbw_gbps)
-    for fs, base_fs in _matched(a.filesystems, b.filesystems, lambda r: r.mountpoint):
+
+
+def _sequential_io(run: BenchmarkRunBundle) -> tuple[int, int] | None:
+    stages = run.manifest.resolved_config.get("stages", {})
+    fs = stages.get("l1_micro", {}).get("filesystem", {})
+    if "seq_block_size_kb" not in fs or "seq_file_size_mb" not in fs:
+        return None
+    return fs["seq_block_size_kb"], fs["seq_file_size_mb"]
+
+
+def _compare_filesystems(rows: list[MetricDiffRow], a: L1MicroResult, b: L1MicroResult) -> None:
+    for fs, base_fs in _matched(
+        a.filesystems, b.filesystems, lambda r: (r.mountpoint, r.engine, r.scratch_bytes_tested)
+    ):
         _add_diff(
             rows,
             f"L1 FS Cold Read ({fs.mountpoint})",
@@ -222,6 +235,8 @@ def compare_runs(run_a: BenchmarkRunBundle, run_b: BenchmarkRunBundle) -> Compar
     rows: list[MetricDiffRow] = []
     if run_a.l1 and run_b.l1:
         _compare_l1(rows, run_a.l1, run_b.l1)
+        if (io := _sequential_io(run_a)) and io == _sequential_io(run_b):
+            _compare_filesystems(rows, run_a.l1, run_b.l1)
     if run_a.l4 and run_b.l4:
         _compare_l4(rows, run_a.l4, run_b.l4)
 

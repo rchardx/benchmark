@@ -352,8 +352,8 @@ def render_run_dashboard(
             renderables.append(t3b)
 
     # [4] L0 -> L4 Step-Time Breakdown
-    if bundle.l3 is not None and bundle.l3.waterfalls:
-        wf_key, wf = next(iter(bundle.l3.waterfalls.items()))
+    if bundle.l3 and (waterfalls := bundle.l3.match_waterfalls(bundle.l4)):
+        wf_key, (wf, _) = next(iter(waterfalls.items()))
         tot = max(wf.l4_measured_ms, 1e-6)
         t4 = Table(title=f"4. Step-Time Breakdown (L0 -> L4) ({wf_key})", expand=False)
         t4.add_column("Component")

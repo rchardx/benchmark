@@ -30,6 +30,7 @@ from bench.core.models import (
     estimate_dp_communication,
     measured_ceilings,
     training_step,
+    unique_by,
 )
 from bench.core.timer import _should_stop_early, benchmark_callable
 from bench.llmbench.batches import run_batches
@@ -202,8 +203,6 @@ def _run_single_device_training_for_dtype(
     l0: L0ProbeResult,
     l1: L1MicroResult | None,
 ) -> tuple[list[TrainRow], _StepBaselines, list[Anomaly]]:
-    rows: list[TrainRow] = []
-    baselines: _StepBaselines = {}
     anomalies: list[Anomaly] = []
 
     if device.type == "cuda" and torch.cuda.is_available():
@@ -351,9 +350,7 @@ def _run_single_device_training_for_dtype(
             compiled=compiled,
         )
         row.checkpointed = _checkpointing(model)
-        # A DP baseline must come from a comparable fixed, eager optimizer step.
-        if not extra and not row.compiled and not row.checkpointed:
-            baselines[training_step(dtype, pt)] = row.timing.p50_ms
+
         return row
 
     rows = run_batches(
@@ -368,7 +365,9 @@ def _run_single_device_training_for_dtype(
     optimizer.zero_grad(set_to_none=True)
     if device.type == "cuda":
         torch.cuda.empty_cache()
-    return rows, baselines, anomalies
+    fixed = (r for r in rows if not r.adaptive and not r.compiled and not r.checkpointed)
+    unique = unique_by(fixed, lambda r: training_step(r.dtype, r))
+    return rows, {key: row.timing.p50_ms for key, row in unique.items()}, anomalies
 
 
 def _wrap_fsdp2(model: nn.Module, world_size: int) -> nn.Module:

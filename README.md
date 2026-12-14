@@ -86,7 +86,9 @@ Instead of relying on vendor whitepaper FLOPS or black-box end-to-end scripts, `
   construction and greedy token selection, not tokenization or serving overhead.
 
 For two runs, `bench compare` pairs measurements by workload and skips points
-that occur more than once in either run. L4 requires the same model, precision,
+that occur more than once in either run. Filesystem comparisons require the same
+mountpoint, I/O engine, tested scratch size and configured sequential file and
+block sizes. L4 requires the same model, precision,
 batch, sequence length, parallelism and execution settings. Fixed and adaptive
 batches are compared separately. Inference also matches KV precision, generation
 length, retained logits and graph execution.

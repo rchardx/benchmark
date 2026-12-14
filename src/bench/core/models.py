@@ -653,6 +653,13 @@ class L3RooflineResult(ResultModel):
     predictions: list[PredictedWorkloadPoint] = Field(default_factory=list)
     waterfalls: dict[str, WaterfallBuckets] = Field(default_factory=dict)
 
+    def match_waterfalls(
+        self, l4: L4LLMResult | None
+    ) -> dict[str, tuple[WaterfallBuckets, TrainRow]]:
+        """Join stored breakdowns only to unambiguous measurements, including on re-export."""
+        rows = l4.waterfall_rows if l4 else {}
+        return {key: (wf, rows[key]) for key, wf in self.waterfalls.items() if key in rows}
+
     def match_inference(self, row: InferRow) -> PredictedWorkloadPoint | None:
         if row.adaptive or row.parallelism != (1, 1, 1):
             return None

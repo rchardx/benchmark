@@ -635,13 +635,14 @@ def test_prefill_times_the_first_token_without_extrapolating_idle_devices(
 
 def test_dp_compares_only_matching_eager_optimizer_steps(monkeypatch: pytest.MonkeyPatch) -> None:
     points = tuple(
-        TrainPointSpec(micro_batch_size=2, seq_len=128, grad_accum_steps=ga) for ga in (1, 4, 8)
+        TrainPointSpec(micro_batch_size=2, seq_len=128, grad_accum_steps=ga)
+        for ga in (1, 4, 2, 2, 8)
     )
     cfg = BenchmarkConfig(stages=SuiteStagesConfig(l4_llm=L4StageConfig(train_points=points)))
     spec = _tiny_qwen_spec()
     model = torch.nn.Linear(1, 1)
     monkeypatch.setattr(train, "build_synthetic_causal_lm", Mock(return_value=(model, False)))
-    step_ms = iter((12.0, 8.0, 9.0))
+    step_ms = iter((12.0, 8.0, 6.0, 7.0, 9.0))
 
     def measure(*args: Any, **kwargs: Any) -> TimingSummary:
         ms = next(step_ms)
@@ -680,10 +681,10 @@ def test_dp_compares_only_matching_eager_optimizer_steps(monkeypatch: pytest.Mon
         ),
     )
     rows = run_distributed_dp_benchmark(cfg, spec, _cpu_only_l0(), l1, dtype="fp32")
-    assert len(rows) == 6
+    assert len(rows) == 2 * len(points)
     for row in rows:
         assert row.empirical_mfu_pct is None and row.spec_mfu_pct is not None
-        if row.grad_accum_steps == 8:
+        if row.grad_accum_steps in (2, 8):
             assert row.weak_scaling_efficiency_pct is None
             assert row.exposed_comm_ms is None and row.comm_overlap_pct is None
             continue

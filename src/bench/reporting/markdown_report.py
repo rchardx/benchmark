@@ -361,7 +361,8 @@ def generate_markdown_report(bundle: BenchmarkRunBundle) -> str:
                     f"| `{ir.phase}` | `{ir.dtype}` (`{ir.kv_dtype}`) | `B={ir.batch_size}, S={ir.seq_or_context_len}` {batch_label(ir)} | **{ir.timing.p50_ms:.2f}** / {ir.timing.p99_ms:.2f} ms | {ir.timing.cv_pct:.2f}% | {inference_prediction(bundle.l3, ir)} | **{ir.tokens_per_sec_per_gpu:,.1f}** | **{ir.tokens_per_sec_node:,.1f}** | **{_fmt(eff, '.1f', '%')}** {name} |"
                 )
 
-    if bundle.l3 is not None and (bundle.l3.ridge_points or bundle.l3.waterfalls):
+    waterfalls = bundle.l3.match_waterfalls(bundle.l4) if bundle.l3 else {}
+    if bundle.l3 is not None and (bundle.l3.ridge_points or waterfalls):
         lines.extend(
             [
                 "",
@@ -380,9 +381,9 @@ def generate_markdown_report(bundle: BenchmarkRunBundle) -> str:
                 lines.append(
                     f"| `{rp.dtype}` | {rp.empirical_mamf_tflops:.1f} TFLOPS | {rp.empirical_bw_gbps:.1f} GB/s | **{rp.empirical_ridge_flop_per_byte:.1f} FLOP/B** | {_fmt(rp.spec_ridge_flop_per_byte, '.1f', ' FLOP/B')} |"
                 )
-        if bundle.l3.waterfalls:
+        if waterfalls:
             lines.extend(["", STEP_TIME_NOTE])
-        for wf_key, wf in bundle.l3.waterfalls.items():
+        for wf_key, (wf, _) in waterfalls.items():
             tot = max(wf.l4_measured_ms, 1e-6)
             lines.extend(
                 [

@@ -836,6 +836,8 @@ def test_batch_search_preserves_presets_and_reports_observed_results(
     )
     l3 = L3RooflineResult(predictions=[prediction])
     assert l3.match_inference(prefill) is prediction
+    duplicate = l3.model_copy(update={"predictions": [prediction, prediction.model_copy()]})
+    assert duplicate.match_inference(prefill) is None
     for change in (
         {"adaptive": True},
         {"cuda_graph_enabled": True},
@@ -985,6 +987,15 @@ def test_compare_runs_env_drift_and_reference_catalog(
     l4_metrics = [m for m in comp.metrics if m.metric.startswith("L4 ")]
     assert len(l4_metrics) == 5 and all(m.delta_pct == 0 for m in l4_metrics)
 
+    assert sum(m.metric.startswith("L1 FS ") for m in comp.metrics) == 3
+    fs_cfg = bundle_b.manifest.resolved_config["stages"]["l1_micro"]["filesystem"]
+    fs_cfg["seq_block_size_kb"] //= 2
+    assert not any(m.metric.startswith("L1 FS ") for m in compare_runs(bundle_a, bundle_b).metrics)
+    fs_cfg["seq_block_size_kb"] *= 2
+    buffered, direct = bundle_b.l1.filesystems
+    bundle_b.l1.filesystems.append(buffered.model_copy())
+    direct.engine = "native_buffered"
+
     single, ddp, fsdp = bundle_b.l4.train_rows
     single.checkpointed = False
     ddp.model_id = "tiny_qwen3"
@@ -992,7 +1003,19 @@ def test_compare_runs_env_drift_and_reference_catalog(
     decode, prefill = bundle_b.l4.infer_rows
     decode.adaptive = True
     prefill.world_size = prefill.dp_replicas = 1
-    assert not any(m.metric.startswith("L4 ") for m in compare_runs(bundle_a, bundle_b).metrics)
+    unmatched = compare_runs(bundle_a, bundle_b)
+    assert not any(m.metric.startswith(("L4 ", "L1 FS ")) for m in unmatched.metrics)
+
+    # Re-exporting a legacy waterfall must not attribute it to either duplicate.
+    replay = export_run_bundle(bundle_b, out_dir)
+    assert "No step-time breakdown is available." in (replay / "report.html").read_text()
+    assert "Where Does Training Step Time Go?" not in (replay / "summary.md").read_text()
+    assert "4. Step-Time Breakdown" not in render_run_dashboard(bundle_b, run_dir=replay)
+    assert "waterfall_l4_ms" not in bundle_b.digest.headline_kpis
+    metrics = pq.read_table(replay / "metrics.parquet").to_pylist()
+    duplicates = [r for r in metrics if r["category"] == "train_fsdp2"]
+    assert len(duplicates) == 2
+    assert all(r["predicted_ms"] is r["prediction_error_pct"] is None for r in duplicates)
 
     assert comp.has_env_drift is True
     assert any(d.field == "cpu_governor" for d in comp.env_drifts)
