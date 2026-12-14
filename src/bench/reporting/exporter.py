@@ -121,8 +121,8 @@ def build_headline_kpis(
                 if best_dec.empirical_bwu_pct is not None:
                     infer_kpi["decode_emp_bwu_pct"] = round(best_dec.empirical_bwu_pct, 1)
             kpis["qwen3_infer"] = infer_kpi
-    if l3 is not None and l3.waterfalls:
-        _, wf = next(iter(l3.waterfalls.items()))
+    if l3 and (waterfalls := l3.match_waterfalls(l4)):
+        wf, _ = next(iter(waterfalls.values()))
         kpis["waterfall_l4_ms"] = round(wf.l4_measured_ms, 2)
         kpis["waterfall_l3_residual_pct"] = round(wf.l3_to_l4_residual_pct, 2)
     return kpis
@@ -290,8 +290,10 @@ def _write_metrics_parquet(bundle: BenchmarkRunBundle, path: Path) -> None:
             )
 
     if bundle.l4 is not None:
+        waterfalls = bundle.l3.match_waterfalls(bundle.l4) if bundle.l3 else {}
         for tr in bundle.l4.train_rows:
-            wf = bundle.l3.waterfalls.get(tr.regime_key) if bundle.l3 else None
+            match = waterfalls.get(tr.regime_key)
+            wf = match[0] if match else None
             rows.append(
                 {
                     "run_id": run_id,

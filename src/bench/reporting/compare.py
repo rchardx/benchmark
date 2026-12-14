@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable, Iterator
 from io import StringIO
 from pathlib import Path
 from typing import Literal
@@ -11,7 +12,15 @@ from rich.console import Console
 from rich.table import Table
 
 from bench.config.schemas import ReferenceCardSpec
-from bench.core.models import BenchmarkRunBundle, ResultModel
+from bench.core.models import (
+    BenchmarkRunBundle,
+    L1MicroResult,
+    L4LLMResult,
+    ResultModel,
+    TrainRow,
+    training_step,
+    unique_by,
+)
 from bench.reporting.metrics import cpu_triad_gbps
 
 
@@ -72,64 +81,131 @@ def _add_diff(
     )
 
 
-def _extract_flat_metrics(bundle: BenchmarkRunBundle) -> dict[str, tuple[float, str]]:
-    out: dict[str, tuple[float, str]] = {}
-    if bundle.l1 is not None:
-        if (cpu_bw := cpu_triad_gbps(bundle.l1)) is not None:
-            out["L1 CPU STREAM Triad"] = (cpu_bw, "GB/s")
-        for dt, tf in bundle.l1.cpu.compute_tflops.items():
-            out[f"L1 CPU Matmul ({dt.upper()})"] = (tf, "TFLOPS")
-        if bundle.l1.gpu is not None:
-            out["L1 GPU BabelStream Triad"] = (bundle.l1.gpu.hbm_triad_gbps, "GB/s")
-            for dt, tf in bundle.l1.gpu.mamf_tflops.items():
-                out[f"L1 GPU MAMF ({dt.upper()}, best observed)"] = (tf, "TFLOPS")
-            for dt, sweep in bundle.l1.gpu.mamf_sweeps.items():
-                for sample in sweep.samples:
-                    m, n, k = sample.shape
-                    out[f"L1 GPU {dt.upper()} M{m} N{n} K{k}"] = (sample.tflops, "TFLOPS")
-        if bundle.l1.interconnect is not None:
-            out["L1 PCIe Pinned H2D"] = (bundle.l1.interconnect.host_to_device_pinned_gbps, "GB/s")
-            out["L1 PCIe Pinned D2H"] = (bundle.l1.interconnect.device_to_host_pinned_gbps, "GB/s")
-            if bundle.l1.interconnect.p2p_bidir_median_gbps is not None:
-                out["L1 Inter-GPU P2P Bidir"] = (
-                    bundle.l1.interconnect.p2p_bidir_median_gbps,
-                    "GB/s",
+def _matched[T, K](a: list[T], b: list[T], key: Callable[[T], K]) -> Iterator[tuple[T, T]]:
+    """Pair unique observations in target order before formatting their labels."""
+    baseline = unique_by(b, key)
+    for k, row in unique_by(a, key).items():
+        if k in baseline:
+            yield row, baseline[k]
+
+
+def _compare_l1(rows: list[MetricDiffRow], a: L1MicroResult, b: L1MicroResult) -> None:
+    _add_diff(rows, "L1 CPU STREAM Triad", "GB/s", cpu_triad_gbps(a), cpu_triad_gbps(b))
+    for dt, tf in a.cpu.compute_tflops.items():
+        _add_diff(rows, f"L1 CPU Matmul ({dt.upper()})", "TFLOPS", tf, b.cpu.compute_tflops.get(dt))
+    if a.gpu and b.gpu:
+        _add_diff(
+            rows, "L1 GPU BabelStream Triad", "GB/s", a.gpu.hbm_triad_gbps, b.gpu.hbm_triad_gbps
+        )
+        for dt, tf in a.gpu.mamf_tflops.items():
+            label = f"L1 GPU MAMF ({dt.upper()}, best observed)"
+            _add_diff(rows, label, "TFLOPS", tf, b.gpu.mamf_tflops.get(dt))
+        for dt, sweep in a.gpu.mamf_sweeps.items():
+            other = b.gpu.mamf_sweeps.get(dt)
+            if other is None:
+                continue
+            for sample, ref in _matched(sweep.samples, other.samples, lambda r: r.shape):
+                m, n, k = sample.shape
+                _add_diff(
+                    rows, f"L1 GPU {dt.upper()} M{m} N{n} K{k}", "TFLOPS", sample.tflops, ref.tflops
                 )
-        if bundle.l1.collectives is not None:
-            for cr in bundle.l1.collectives.rows:
-                out[f"L1 {cr.collective} ({cr.ranks} ranks, {cr.size_bytes} B) busbw"] = (
-                    cr.busbw_gbps,
-                    "GB/s",
-                )
-        for fs in bundle.l1.filesystems:
-            if fs.seq_read_4m_cold_gbps is not None:
-                out[f"L1 FS Cold Read ({fs.mountpoint})"] = (fs.seq_read_4m_cold_gbps, "GB/s")
-            out[f"L1 FS Write+fsync ({fs.mountpoint})"] = (
-                fs.seq_write_4m_buffered_fsync_gbps,
-                "GB/s",
-            )
-    if bundle.l4 is not None:
-        for tr in bundle.l4.train_rows:
-            flags = " ".join(
-                name
-                for name, enabled in (
-                    ("compiled", tr.compiled),
-                    ("checkpointed", tr.checkpointed),
-                    ("liger", tr.liger_enabled),
-                    ("adaptive", tr.adaptive),
-                )
-                if enabled
-            )
-            key = f"L4 Train {tr.regime_key} world={tr.world_size} {flags}".strip()
-            out[key] = (tr.tokens_per_sec_per_gpu, "tok/s/GPU")
-        for ir in bundle.l4.infer_rows:
-            key = (
-                f"L4 Infer {ir.phase} {ir.dtype.upper()} B{ir.batch_size}xS{ir.seq_or_context_len}"
-                f" KV={ir.kv_dtype} gen={ir.gen_tokens} keep={ir.logits_to_keep} TP={ir.tp_degree}"
-                f" {'graph' if ir.cuda_graph_enabled else 'eager'} {'adaptive' if ir.adaptive else 'fixed'}"
-            )
-            out[key] = (ir.tokens_per_sec_per_gpu, "tok/s/GPU")
-    return out
+    if a.interconnect and b.interconnect:
+        x, y = a.interconnect, b.interconnect
+        for label, va, vb in (
+            ("PCIe Pinned H2D", x.host_to_device_pinned_gbps, y.host_to_device_pinned_gbps),
+            ("PCIe Pinned D2H", x.device_to_host_pinned_gbps, y.device_to_host_pinned_gbps),
+            ("Inter-GPU P2P Bidir", x.p2p_bidir_median_gbps, y.p2p_bidir_median_gbps),
+        ):
+            _add_diff(rows, f"L1 {label}", "GB/s", va, vb)
+    if a.collectives and b.collectives:
+        for cr, base in _matched(
+            a.collectives.rows, b.collectives.rows, lambda r: (r.collective, r.ranks, r.size_bytes)
+        ):
+            label = f"L1 {cr.collective} ({cr.ranks} ranks, {cr.size_bytes} B) busbw"
+            _add_diff(rows, label, "GB/s", cr.busbw_gbps, base.busbw_gbps)
+
+
+def _sequential_io(run: BenchmarkRunBundle) -> tuple[int, int] | None:
+    stages = run.manifest.resolved_config.get("stages", {})
+    fs = stages.get("l1_micro", {}).get("filesystem", {})
+    if "seq_block_size_kb" not in fs or "seq_file_size_mb" not in fs:
+        return None
+    return fs["seq_block_size_kb"], fs["seq_file_size_mb"]
+
+
+def _compare_filesystems(rows: list[MetricDiffRow], a: L1MicroResult, b: L1MicroResult) -> None:
+    for fs, base_fs in _matched(
+        a.filesystems, b.filesystems, lambda r: (r.mountpoint, r.engine, r.scratch_bytes_tested)
+    ):
+        _add_diff(
+            rows,
+            f"L1 FS Cold Read ({fs.mountpoint})",
+            "GB/s",
+            fs.seq_read_4m_cold_gbps,
+            base_fs.seq_read_4m_cold_gbps,
+        )
+        _add_diff(
+            rows,
+            f"L1 FS Write+fsync ({fs.mountpoint})",
+            "GB/s",
+            fs.seq_write_4m_buffered_fsync_gbps,
+            base_fs.seq_write_4m_buffered_fsync_gbps,
+        )
+
+
+def _training_label(row: TrainRow) -> str:
+    flags = " ".join(
+        name
+        for name, enabled in (
+            ("compiled", row.compiled),
+            ("checkpointed", row.checkpointed),
+            ("liger", row.liger_enabled),
+            ("adaptive", row.adaptive),
+        )
+        if enabled
+    )
+    return f"L4 Train {row.regime_key} world={row.world_size} {flags}".rstrip()
+
+
+def _compare_l4(rows: list[MetricDiffRow], a: L4LLMResult, b: L4LLMResult) -> None:
+    if a.model_id != b.model_id:
+        return
+    for tr, train_base in _matched(
+        a.train_rows,
+        b.train_rows,
+        lambda r: (
+            r.model_id,
+            training_step(r.dtype, r),
+            r.parallel_mode,
+            r.world_size,
+            r.compiled,
+            r.checkpointed,
+            r.liger_enabled,
+            r.adaptive,
+        ),
+    ):
+        _add_diff(
+            rows,
+            _training_label(tr),
+            "tok/s/GPU",
+            tr.tokens_per_sec_per_gpu,
+            train_base.tokens_per_sec_per_gpu,
+        )
+    for ir, infer_base in _matched(
+        a.infer_rows,
+        b.infer_rows,
+        lambda r: (r.model_id, r.dtype, r.point, r.parallelism, r.adaptive),
+    ):
+        label = (
+            f"L4 Infer {ir.phase} {ir.dtype.upper()} B{ir.batch_size}xS{ir.seq_or_context_len}"
+            f" KV={ir.kv_dtype} gen={ir.gen_tokens} keep={ir.logits_to_keep} TP={ir.tp_degree}"
+            f" {'graph' if ir.cuda_graph_enabled else 'eager'} {'adaptive' if ir.adaptive else 'fixed'}"
+        )
+        if ir.world_size != 1 or ir.dp_replicas != 1:
+            label += f" world={ir.world_size} DP={ir.dp_replicas}"
+        _add_diff(
+            rows, label, "tok/s/GPU", ir.tokens_per_sec_per_gpu, infer_base.tokens_per_sec_per_gpu
+        )
 
 
 def compare_runs(run_a: BenchmarkRunBundle, run_b: BenchmarkRunBundle) -> ComparisonResult:
@@ -156,14 +232,13 @@ def compare_runs(run_a: BenchmarkRunBundle, run_b: BenchmarkRunBundle) -> Compar
     ]
     drifts = [EnvDriftItem(field=k, value_a=va, value_b=vb) for k, va, vb in env_checks if va != vb]
 
-    map_a = _extract_flat_metrics(run_a)
-    map_b = _extract_flat_metrics(run_b)
     rows: list[MetricDiffRow] = []
-    for key in map_a:
-        if key in map_b:
-            va, unit = map_a[key]
-            vb, _ = map_b[key]
-            _add_diff(rows, key, unit, va, vb)
+    if run_a.l1 and run_b.l1:
+        _compare_l1(rows, run_a.l1, run_b.l1)
+        if (io := _sequential_io(run_a)) and io == _sequential_io(run_b):
+            _compare_filesystems(rows, run_a.l1, run_b.l1)
+    if run_a.l4 and run_b.l4:
+        _compare_l4(rows, run_a.l4, run_b.l4)
 
     return ComparisonResult(
         mode="run_vs_run",
@@ -230,7 +305,7 @@ def compare_run_to_reference(run: BenchmarkRunBundle, ref: ReferenceCardSpec) ->
                 if tr.dtype in ref.dense_tflops:
                     _add_diff(
                         rows,
-                        f"L4 Train {tr.parallel_mode} ({tr.dtype.upper()}) vs. Ref Dense Peak",
+                        f"{_training_label(tr)} vs. Ref Dense Peak",
                         "TFLOPS",
                         tr.achieved_tflops_per_gpu,
                         ref.dense_tflops[tr.dtype],

@@ -45,7 +45,7 @@ from bench.reporting.metrics import (
     size_label,
 )
 from bench.reporting.metrics import format_metric as _fmt
-from bench.reporting.step_time import match_train_row, step_time_components
+from bench.reporting.step_time import step_time_components
 
 DTYPE_COLORS: dict[str, str] = {
     "bf16": "#2563eb",
@@ -1316,18 +1316,16 @@ def _step_time_section(bundle: BenchmarkRunBundle) -> str:
         "<em>Spec-MFU</em> compares achieved FLOPS with the datasheet peak; "
         "<em>Empirical-MFU</em> compares them with the L1 measured matmul ceiling.</div>"
     )
-    if bundle.l3 is None or not bundle.l3.waterfalls:
+    waterfalls = bundle.l3.match_waterfalls(bundle.l4) if bundle.l3 else {}
+    if not waterfalls:
         return banner + '<div class="callout info">No step-time breakdown is available.</div>'
-    train_rows = bundle.l4.train_rows if bundle.l4 is not None else []
-    keys = list(bundle.l3.waterfalls)
+    keys = list(waterfalls)
     selector = ""
     if len(keys) > 1:
         opts = "".join(f'<option value="{i}">{html.escape(k)}</option>' for i, k in enumerate(keys))
         selector = f'<label class="regime-select">Training regime: <select onchange="showRegime(this.value)">{opts}</select></label>'
     blocks = []
-    for i, key in enumerate(keys):
-        wf = bundle.l3.waterfalls[key]
-        tr = match_train_row(key, train_rows)
+    for i, (key, (wf, tr)) in enumerate(waterfalls.items()):
         pills = [
             ("L0 Datasheet Peak Floor", _fmt(wf.l0_ideal_ms, ".1f", " ms")),
             ("L1 Measured Hardware Floor", f"{wf.l1_empirical_floor_ms:.1f} ms"),
@@ -1341,12 +1339,10 @@ def _step_time_section(bundle: BenchmarkRunBundle) -> str:
             f'<div class="pill"><div class="pill-t">{html.escape(t)}</div><div class="pill-v">{html.escape(v)}</div></div>'
             for t, v in pills
         )
-        mfu_html = ""
-        if tr is not None:
-            mfu_html = (
-                f'<div class="pill mfu"><div class="pill-t">Spec-MFU (vs. datasheet)</div><div class="pill-v">{_fmt(tr.spec_mfu_pct, ".1f", "%")}</div></div>'
-                f'<div class="pill mfu"><div class="pill-t">Empirical-MFU (vs. real hardware)</div><div class="pill-v">{_fmt(tr.empirical_mfu_pct, ".1f", "%")}</div></div>'
-            )
+        mfu_html = (
+            f'<div class="pill mfu"><div class="pill-t">Spec-MFU (vs. datasheet)</div><div class="pill-v">{_fmt(tr.spec_mfu_pct, ".1f", "%")}</div></div>'
+            f'<div class="pill mfu"><div class="pill-t">Empirical-MFU (vs. real hardware)</div><div class="pill-v">{_fmt(tr.empirical_mfu_pct, ".1f", "%")}</div></div>'
+        )
         tot = max(wf.l4_measured_ms, 1e-9)
         comp_rows: list[list[object]] = []
         for comp in step_time_components(wf):

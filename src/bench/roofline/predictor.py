@@ -19,6 +19,7 @@ from bench.core.models import (
     Anomaly,
     AttentionShape,
     GemmShape,
+    InferencePoint,
     L0ProbeResult,
     L1MicroResult,
     L2OpResult,
@@ -33,7 +34,6 @@ from bench.core.models import (
     TrainRow,
     WaterfallBuckets,
     estimate_dp_communication,
-    inference_key,
     measured_ceilings,
 )
 
@@ -342,20 +342,29 @@ def _predict_inference(
     elem = DTYPE_EFFECTIVE_BYTES[kv_dtype]
     if isinstance(point, InferDecodePointSpec):
         rows = head_rows = batch
-        phase: Literal["decode", "prefill"] = "decode"
         work, reads = spec.decode_work_per_request(point.context_len, point.gen_tokens, kv_dtype)
         flops = work * batch
         kv_bytes = batch * reads
-        key = inference_key(
-            phase, batch, point.context_len, kv_dtype, gen_tokens=point.gen_tokens, graph=graph
+        workload = InferencePoint(
+            phase="decode",
+            batch=batch,
+            length=point.context_len,
+            kv_dtype=kv_dtype,
+            gen_tokens=point.gen_tokens,
+            graph=graph,
         )
     else:
-        phase = "prefill"
         rows = batch * point.seq_len
         head_rows = batch * min(logits_to_keep, point.seq_len)
         flops = rows * spec.fwd_flops_per_token(point.seq_len, logits_to_keep=logits_to_keep)
         kv_bytes = rows * spec.kv_cache_bytes_per_token(kv_dtype)
-        key = inference_key(phase, batch, point.seq_len, kv_dtype, logits_to_keep=logits_to_keep)
+        workload = InferencePoint(
+            phase="prefill",
+            batch=batch,
+            length=point.seq_len,
+            kv_dtype=kv_dtype,
+            logits_to_keep=logits_to_keep,
+        )
 
     proj_params = layers * spec.per_layer_linear_params
     proj_flops = 2 * rows * proj_params
@@ -404,8 +413,8 @@ def _predict_inference(
     launches = 1 if graph else (14 + 7 * int(packed)) * layers + 3
     dispatch_ms = launches * launch_ms
     return PredictedWorkloadPoint(
-        workload_type=phase,
-        key=key,
+        workload_type=workload.phase,
+        key=workload.key,
         dtype=rp.dtype,
         l0_ideal_ms=ideal,
         l1_floor_ms=floor,
@@ -525,7 +534,7 @@ def _build_waterfalls(
     waterfalls: dict[str, WaterfallBuckets] = {}
     anomalies: list[Anomaly] = []
 
-    for row in l4.train_rows:
+    for key, row in l4.waterfall_rows.items():
         if row.dtype not in by_dtype:
             continue
         b5_comm_ms = _estimate_exposed_comm_ms(
@@ -546,7 +555,6 @@ def _build_waterfalls(
         b6_residual_ms = l4_meas_ms - l3_pred_ms
         residual_pct = (b6_residual_ms / max(l4_meas_ms, 1e-9)) * 100.0
 
-        key = row.regime_key
         waterfalls[key] = WaterfallBuckets(
             l0_ideal_ms=estimate.ideal_ms,
             l1_empirical_floor_ms=estimate.floor_ms,

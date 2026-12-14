@@ -25,9 +25,12 @@ from bench.core.models import (
     L0ProbeResult,
     L1MicroResult,
     TimingSummary,
+    TrainingStep,
     TrainRow,
     estimate_dp_communication,
     measured_ceilings,
+    training_step,
+    unique_by,
 )
 from bench.core.timer import _should_stop_early, benchmark_callable
 from bench.llmbench.batches import run_batches
@@ -36,11 +39,7 @@ from bench.llmbench.synthetic_qwen import (
     generate_zipfian_tokens,
 )
 
-type _StepBaselines = dict[tuple[str, int, int, int], float]
-
-
-def _step_key(dtype: str, pt: TrainPointSpec) -> tuple[str, int, int, int]:
-    return dtype, pt.micro_batch_size, pt.seq_len, pt.grad_accum_steps
+type _StepBaselines = dict[TrainingStep, float]
 
 
 def _find_free_port() -> int:
@@ -204,8 +203,6 @@ def _run_single_device_training_for_dtype(
     l0: L0ProbeResult,
     l1: L1MicroResult | None,
 ) -> tuple[list[TrainRow], _StepBaselines, list[Anomaly]]:
-    rows: list[TrainRow] = []
-    baselines: _StepBaselines = {}
     anomalies: list[Anomaly] = []
 
     if device.type == "cuda" and torch.cuda.is_available():
@@ -353,9 +350,7 @@ def _run_single_device_training_for_dtype(
             compiled=compiled,
         )
         row.checkpointed = _checkpointing(model)
-        # A DP baseline must come from a comparable fixed, eager optimizer step.
-        if not extra and not row.compiled and not row.checkpointed:
-            baselines[_step_key(dtype, pt)] = row.timing.p50_ms
+
         return row
 
     rows = run_batches(
@@ -370,7 +365,9 @@ def _run_single_device_training_for_dtype(
     optimizer.zero_grad(set_to_none=True)
     if device.type == "cuda":
         torch.cuda.empty_cache()
-    return rows, baselines, anomalies
+    fixed = (r for r in rows if not r.adaptive and not r.compiled and not r.checkpointed)
+    unique = unique_by(fixed, lambda r: training_step(r.dtype, r))
+    return rows, {key: row.timing.p50_ms for key, row in unique.items()}, anomalies
 
 
 def _wrap_fsdp2(model: nn.Module, world_size: int) -> nn.Module:
@@ -634,7 +631,7 @@ def run_distributed_dp_benchmark(
                 l1=l1,
                 liger_enabled=bool(rec["liger_enabled"]),
                 compiled=False,
-                single_gpu_step_ms=baselines.get(_step_key(dtype, pt)),
+                single_gpu_step_ms=baselines.get(training_step(dtype, pt)),
             )
         )
     return dp_rows

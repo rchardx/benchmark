@@ -68,8 +68,8 @@ Instead of relying on vendor whitepaper FLOPS or black-box end-to-end scripts, `
   not establish numerical quality on a trained model.
 - L3 uses the larger of compute and memory times for each roofline floor.
   Operator scaling, launch costs and overlap are estimates. The signed
-  residual is measured time minus prediction. The reports compare fixed
-  inference regimes only when context, batch, precision, generation length,
+  residual is measured time minus prediction. L3 predictions apply to fixed,
+  single-replica inference when context, batch, precision, generation length,
   output settings and graph execution match. Attention and the output head
   use the base precision. L2 measures unfused projection shapes for fixed
   GPU inference points, including FP8 row padding. When any shape is missing,
@@ -84,6 +84,14 @@ Instead of relying on vendor whitepaper FLOPS or black-box end-to-end scripts, `
   micro-batch, sequence length and accumulation count. Inference runs one replica:
   node throughput is not scaled by the number of idle GPUs. TTFT includes cache
   construction and greedy token selection, not tokenization or serving overhead.
+
+For two runs, `bench compare` pairs measurements by workload and skips points
+that occur more than once in either run. Filesystem comparisons require the same
+mountpoint, I/O engine, tested scratch size and configured sequential file and
+block sizes. L4 requires the same model, precision,
+batch, sequence length, parallelism and execution settings. Fixed and adaptive
+batches are compared separately. Inference also matches KV precision, generation
+length, retained logits and graph execution.
 
 ## AI Agent Autonomous Benchmark Guide
 
