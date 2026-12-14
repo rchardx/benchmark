@@ -349,6 +349,23 @@ def test_gemm_shape_drop_requires_reliable_comparable_shapes(
         assert ("M sweep" in drops[0].detail) == fixed
 
 
+def _legacy_op(name: str, label: str) -> OpBenchRow:
+    return OpBenchRow.model_validate(
+        {
+            "op_name": name,
+            "shape_desc": label,
+            "dtype": "bf16",
+            "flops": 1e12,
+            "bytes_accessed": 1e9,
+            "arithmetic_intensity": 1000,
+            "timing": TimingSummary.from_samples_ms([62.5]),
+            "achieved_tflops": 16,
+            "achieved_gbps": 16,
+            "kernel_efficiency_pct": 130,
+        }
+    )
+
+
 def test_roofline_does_not_promote_faster_operators_or_invent_missing_ceilings() -> None:
     cfg = load_benchmark_config(suite="quick")
     l0 = _make_local_l0_fixture(include_gpus=False)
@@ -356,18 +373,8 @@ def test_roofline_does_not_promote_faster_operators_or_invent_missing_ceilings()
     l0.cpu.derived_mem_bw_spec_gbps = 100.0
     l1 = L1MicroResult(cpu=CpuMicroResult(stream_triad_gbps=80, compute_tflops={"bf16": 12}))
     spec = load_model_spec()
-    op = OpBenchRow(
-        op_name="qkv_proj",
-        shape=GemmShape(M=4096, K=2048, N=4096),
-        dtype="bf16",
-        flops=1e12,
-        bytes_accessed=1e9,
-        arithmetic_intensity=1000,
-        timing=TimingSummary.from_samples_ms([62.5]),
-        achieved_tflops=16,
-        achieved_gbps=16,
-        kernel_efficiency_pct=130,
-    )
+    op = _legacy_op("qkv_proj", "N=4096,M=4096,K=2048")
+    assert op.shape == GemmShape(M=4096, K=2048, N=4096)
     l2 = L2OpResult(ops=[op])
     assert measured_ceilings(l1, gpu=True, dtype="bf16") == (None, None)
     assert measured_ceilings(l1, gpu=False, dtype="fp32") == (None, 80)
@@ -375,8 +382,41 @@ def test_roofline_does_not_promote_faster_operators_or_invent_missing_ceilings()
     assert [(r.dtype, r.empirical_mamf_tflops) for r in result.ridge_points] == [("bf16", 12)]
     missing, _ = run_l3_roofline(cfg, spec, l0, None, l2)
     assert not missing.ridge_points and not missing.predictions
-    op.shape = GemmShape(M=4096, K=2048, N=2048)
-    assert run_l3_roofline(cfg, spec, l0, l1, l2) == run_l3_roofline(cfg, spec, l0, l1)
+
+
+def test_training_uses_only_compatible_timings_and_efficiencies() -> None:
+    cfg = load_benchmark_config(suite="quick")
+    spec = load_model_spec()
+    l0 = _make_local_l0_fixture(include_gpus=False)
+    l1 = L1MicroResult(cpu=CpuMicroResult(stream_triad_gbps=80, compute_tflops={"bf16": 12}))
+    d = spec.arch.hidden_size
+    incompatible = [
+        _legacy_op("qkv_proj", f"M=4096,K={d},N=1"),
+        _legacy_op("rmsnorm", f"M=4096,D={d},V=32"),
+        _legacy_op("rmsnorm", f"M=4096,D={d},Dff=64"),
+    ]
+    baseline = run_l3_roofline(cfg, spec, l0, l1)
+    assert run_l3_roofline(cfg, spec, l0, l1, L2OpResult(ops=incompatible)) == baseline
+    valid = _legacy_op("rmsnorm", f"D={d},M=4096")
+    clean = run_l3_roofline(cfg, spec, l0, l1, L2OpResult(ops=[valid]))
+    assert clean != baseline
+    mixed = L2OpResult(ops=[*incompatible, valid])
+    assert run_l3_roofline(cfg, spec, l0, l1, mixed) == clean
+
+
+def test_decode_requires_every_physical_projection() -> None:
+    cfg = load_benchmark_config(suite="quick")
+    spec = load_model_spec()
+    l0 = _make_local_l0_fixture(include_gpus=False)
+    l1 = L1MicroResult(cpu=CpuMicroResult(stream_triad_gbps=80, compute_tflops={"bf16": 12}))
+    m = cfg.stages.l4_llm.infer_decode_points[0].batch_size
+    ops = [_legacy_op(name, f"N={n},M={m},K={k}") for name, k, n, _ in spec.inference_projections]
+    result, _ = run_l3_roofline(cfg, spec, l0, l1, L2OpResult(ops=ops))
+    assert any(p.uses_l2_projections for p in result.predictions if p.workload_type == "decode")
+    name, k, n, _ = spec.inference_projections[0]
+    ops[0] = _legacy_op(name, f"N={n + 1},M={m},K={k}")
+    partial = run_l3_roofline(cfg, spec, l0, l1, L2OpResult(ops=ops))
+    assert partial == run_l3_roofline(cfg, spec, l0, l1)
 
 
 def test_gpu_microbench_returns_none_when_no_gpus() -> None:

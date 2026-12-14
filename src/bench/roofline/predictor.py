@@ -118,7 +118,7 @@ def _training_samples(
             if name == "fused_linear_cross_entropy":
                 if not isinstance(shape, LossShape) or shape.V != a.vocab_size:
                     continue
-            elif name != "rmsnorm":
+            elif name != "rmsnorm" or type(shape) is not TokenShape:
                 continue
             ms *= tokens / shape.M
             distance = abs(tokens - shape.M)
