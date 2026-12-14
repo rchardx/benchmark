@@ -248,13 +248,19 @@ class FilesystemBenchConfig(StrictModel):
     enabled: bool = True
     mounts: tuple[str, ...] | Literal["auto"] = "auto"
     seq_file_size_mb: int = Field(default=2048, ge=16)
-    seq_block_size_kb: int = Field(default=4096, ge=64)
+    seq_block_size_kb: int = Field(default=4096, ge=64, multiple_of=4)
     rand_file_size_mb: int = Field(default=512, ge=16)
     rand_block_sizes_kb: tuple[int, ...] = (4, 64)
     metadata_file_count: int = Field(default=1000, ge=10)
     max_free_disk_fraction: float = Field(default=0.15, gt=0.01, le=0.50)
     prefer_fio: bool = True
     test_gds: bool = True
+
+    @model_validator(mode="after")
+    def _check_block_size(self) -> FilesystemBenchConfig:
+        if self.seq_block_size_kb > self.seq_file_size_mb * 1024:
+            raise ValueError("The sequential file must fit at least one sequential block")
+        return self
 
 
 class StabilityBenchConfig(StrictModel):
@@ -436,7 +442,6 @@ class BenchmarkConfig(StrictModel):
         *,
         free_vram_bytes: int | None,
         free_ram_bytes: int,
-        free_disk_bytes_by_mount: dict[str, int] | None = None,
         gpu_count: int = 0,
         model_spec: ModelSpec | None = None,
         supported_dtypes: set[str] | None = None,
@@ -578,32 +583,5 @@ class BenchmarkConfig(StrictModel):
         ) or (1024,)
         data["stages"]["l2_opbench"]["token_counts"] = kept_tok_counts
         data["stages"]["l2_opbench"]["seq_lengths"] = kept_seq_lens
-
-        # 4. Filesystem scratch size budget scaling across discovered mounts
-        if free_disk_bytes_by_mount:
-            min_free_disk = min(free_disk_bytes_by_mount.values())
-            max_allowed_mb = max(
-                16,
-                int(
-                    (min_free_disk * self.stages.l1_micro.filesystem.max_free_disk_fraction)
-                    // (1024 * 1024)
-                ),
-            )
-            # Reserve room for seq file + rand file simultaneously (~1.3x seq_file)
-            seq_cap_mb = max(16, int(max_allowed_mb * 0.75))
-            rand_cap_mb = max(16, int(max_allowed_mb * 0.25))
-            fs_cfg = data["stages"]["l1_micro"]["filesystem"]
-            if fs_cfg["seq_file_size_mb"] > seq_cap_mb:
-                old_seq = fs_cfg["seq_file_size_mb"]
-                fs_cfg["seq_file_size_mb"] = seq_cap_mb
-                notes.append(
-                    f"Scaled filesystem seq_file_size_mb {old_seq} -> {seq_cap_mb} MiB to stay <= {fs_cfg['max_free_disk_fraction'] * 100:.0f}% free disk."
-                )
-            if fs_cfg["rand_file_size_mb"] > rand_cap_mb:
-                old_rand = fs_cfg["rand_file_size_mb"]
-                fs_cfg["rand_file_size_mb"] = rand_cap_mb
-                notes.append(
-                    f"Scaled filesystem rand_file_size_mb {old_rand} -> {rand_cap_mb} MiB to stay within free disk budget."
-                )
 
         return BenchmarkConfig.model_validate(data), notes

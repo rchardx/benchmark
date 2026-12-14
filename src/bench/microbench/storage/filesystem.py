@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
+import errno
 import io
 import mmap
 import os
-import shutil
 import time
 from collections.abc import Sequence
 from pathlib import Path
@@ -19,24 +19,21 @@ from bench.core.scratch import ScratchManager
 from bench.runners.fio_runner import run_fio_mount_suite
 
 _ALIGN_BYTES = 4096
-
-
-def _align_down(value: int, alignment: int = _ALIGN_BYTES) -> int:
-    return max(alignment, (value // alignment) * alignment)
+_RAND_CHUNK = 64 * 1024
+_META_PAYLOAD = b"bench-meta-4k-".ljust(4096, b"x")
 
 
 def _alloc_aligned_mmap(
     size_bytes: int, *, fill_pattern: bool = False, seed: int = 2026
 ) -> mmap.mmap:
-    aligned = _align_down(size_bytes, _ALIGN_BYTES)
-    mm = mmap.mmap(-1, aligned)
+    mm = mmap.mmap(-1, size_bytes)
     if fill_pattern:
         # Fill with non-zero pseudo-random bytes so sparse/zero-dedup filesystems never cheat I/O.
         rng = np.random.default_rng(seed)
-        chunk = rng.integers(1, 255, size=min(aligned, 1024 * 1024), dtype=np.uint8).tobytes()
+        chunk = rng.integers(1, 255, size=min(size_bytes, 1024 * 1024), dtype=np.uint8).tobytes()
         offset = 0
-        while offset < aligned:
-            step = min(len(chunk), aligned - offset)
+        while offset < size_bytes:
+            step = min(len(chunk), size_bytes - offset)
             mm[offset : offset + step] = chunk[:step]
             offset += step
     return mm
@@ -101,80 +98,84 @@ def _pwrite_from_aligned(fd: int, mm_view: memoryview, offset: int) -> int:
 
 
 def _run_metadata_storm(meta_dir: Path, count: int) -> dict[str, float]:
-    payload = b"bench-meta-4k-" + (b"x" * (4096 - 14))
+    meta_dir.mkdir()
     paths = [meta_dir / f"f_{i:05d}.dat" for i in range(count)]
 
-    try:
-        t0 = time.perf_counter()
-        for p in paths:
-            fd = os.open(p, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
-            try:
-                os.write(fd, payload)
-            finally:
-                os.close(fd)
-        t_create = max(1e-9, time.perf_counter() - t0)
+    t0 = time.perf_counter()
+    for p in paths:
+        fd = os.open(p, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+        try:
+            os.write(fd, _META_PAYLOAD)
+        finally:
+            os.close(fd)
+    t_create = max(1e-9, time.perf_counter() - t0)
 
-        t0 = time.perf_counter()
-        for p in paths:
-            os.stat(p)
-        t_stat = max(1e-9, time.perf_counter() - t0)
+    t0 = time.perf_counter()
+    for p in paths:
+        os.stat(p)
+    t_stat = max(1e-9, time.perf_counter() - t0)
 
-        t0 = time.perf_counter()
-        for p in paths:
-            fd = os.open(p, os.O_RDONLY)
-            try:
-                os.read(fd, 4096)
-            finally:
-                os.close(fd)
-        t_read = max(1e-9, time.perf_counter() - t0)
+    t0 = time.perf_counter()
+    for p in paths:
+        fd = os.open(p, os.O_RDONLY)
+        try:
+            os.read(fd, 4096)
+        finally:
+            os.close(fd)
+    t_read = max(1e-9, time.perf_counter() - t0)
 
-        t0 = time.perf_counter()
-        for p in paths:
-            os.unlink(p)
-        t_unlink = max(1e-9, time.perf_counter() - t0)
+    t0 = time.perf_counter()
+    for p in paths:
+        os.unlink(p)
+    t_unlink = max(1e-9, time.perf_counter() - t0)
 
-        return {
-            "create": round(count / t_create, 1),
-            "stat": round(count / t_stat, 1),
-            "read": round(count / t_read, 1),
-            "unlink": round(count / t_unlink, 1),
-        }
-    finally:
-        shutil.rmtree(meta_dir, ignore_errors=True)
+    return {
+        "create": round(count / t_create, 1),
+        "stat": round(count / t_stat, 1),
+        "read": round(count / t_read, 1),
+        "unlink": round(count / t_unlink, 1),
+    }
 
 
-def _compute_safe_scratch_sizes(
-    fs_cfg: FilesystemBenchConfig,
-    mount: MountSpec,
-    scratch: ScratchManager,
-    block_bytes: int,
-) -> tuple[int, int]:
-    avail = scratch.free_bytes(mount.mountpoint)
-    budget = int(avail * fs_cfg.max_free_disk_fraction)
-    # Keep combined seq + rand scratch comfortably below budget (<= 85% of allowed slice)
-    safe_total = max(2 * block_bytes, int(budget * 0.85))
-    want_seq = fs_cfg.seq_file_size_mb * 1024 * 1024
-    want_rand = fs_cfg.rand_file_size_mb * 1024 * 1024
-    if want_seq + want_rand > safe_total:
-        seq_b = _align_down(max(block_bytes, int(safe_total * 0.70)), block_bytes)
-        rand_b = _align_down(max(max(block_bytes, 65536), int(safe_total * 0.25)), 65536)
-    else:
-        seq_b = _align_down(max(block_bytes, want_seq), block_bytes)
-        rand_b = _align_down(max(65536, want_rand), 65536)
-    return seq_b, rand_b
+def _compute_safe_scratch_sizes(fs_cfg: FilesystemBenchConfig, mountpoint: str) -> tuple[int, int]:
+    """Reserve 15% for overhead and budget each phase in filesystem allocation units."""
+    stats = os.statvfs(mountpoint)
+    unit = stats.f_frsize or stats.f_bsize
+    budget = int(stats.f_bavail * fs_cfg.max_free_disk_fraction * 0.85)
+
+    def units(size: int) -> int:
+        return (size + unit - 1) // unit
+
+    block = fs_cfg.seq_block_size_kb * 1024
+    minimum = units(block) + units(_RAND_CHUNK)
+    metadata = fs_cfg.metadata_file_count * units(len(_META_PAYLOAD))
+    if budget < max(minimum, metadata):
+        free_mib = stats.f_bavail * unit / 1024**2
+        raise OSError(
+            errno.ENOSPC,
+            f"The {fs_cfg.max_free_disk_fraction:.1%} allowance on {free_mib:.1f} MiB free "
+            "cannot fit the minimum I/O or metadata workload with overhead.",
+        )
+
+    seq = fs_cfg.seq_file_size_mb * 1024**2
+    rand = fs_cfg.rand_file_size_mb * 1024**2
+    if units(seq) + units(rand) > budget:
+        share = min(budget - units(_RAND_CHUNK), budget * seq // (seq + rand))
+        seq = min(seq, max(units(block), share) * unit)
+        rand = min(rand, (budget - units(seq)) * unit)
+    return seq // block * block, rand // _RAND_CHUNK * _RAND_CHUNK
 
 
 def _run_native_mount_suite(
     fs_cfg: FilesystemBenchConfig,
     mount: MountSpec,
-    scratch: ScratchManager,
+    root: Path,
     *,
     seq_bytes: int,
     rand_bytes: int,
-    block_bytes: int,
     meta_metrics: dict[str, float],
 ) -> FilesystemMountResult:
-    probe_file = scratch.allocate_file_path(mount.mountpoint, "odirect_probe.bin")
+    probe_file = root / "odirect_probe.bin"
     odirect_ok = (not mount.is_ram_backed) and _probe_odirect_support(probe_file)
     o_direct_flag = getattr(os, "O_DIRECT", 0) if odirect_ok else 0
 
@@ -184,29 +185,20 @@ def _run_native_mount_suite(
         else ("native_odirect" if odirect_ok else "native_buffered")
     )
 
-    seq_path = scratch.allocate_file_path(
-        mount.mountpoint,
-        "seq_io.bin",
-        expected_bytes=seq_bytes,
-        max_free_fraction=fs_cfg.max_free_disk_fraction,
-    )
-    rand_path = scratch.allocate_file_path(
-        mount.mountpoint,
-        "rand_io.bin",
-        expected_bytes=rand_bytes,
-        max_free_fraction=fs_cfg.max_free_disk_fraction,
-    )
+    seq_path = root / "seq_io.bin"
+    rand_path = root / "rand_io.bin"
+    block_bytes = fs_cfg.seq_block_size_kb * 1024
+    num_seq_blocks = seq_bytes // block_bytes
 
-    seq_mm = _alloc_aligned_mmap(block_bytes, fill_pattern=True, seed=202601)
-    read_mm = _alloc_aligned_mmap(block_bytes, fill_pattern=False)
-    rand_mm = _alloc_aligned_mmap(65536, fill_pattern=True, seed=202602)
-    num_seq_blocks = max(1, seq_bytes // block_bytes)
-    actual_seq_bytes = num_seq_blocks * block_bytes
-
-    try:
-        seq_view = memoryview(seq_mm)
-        read_view = memoryview(read_mm)
-
+    with (
+        _alloc_aligned_mmap(block_bytes, fill_pattern=True, seed=202601) as seq_mm,
+        _alloc_aligned_mmap(block_bytes) as read_mm,
+        _alloc_aligned_mmap(_RAND_CHUNK, fill_pattern=True, seed=202602) as rand_mm,
+        memoryview(seq_mm) as seq_view,
+        memoryview(read_mm) as read_view,
+        memoryview(rand_mm) as view_64k,
+        view_64k[:4096] as view_4k,
+    ):
         # 1. Buffered sequential write: pre-fsync vs total including fsync (writeback cliff check)
         fd = os.open(seq_path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
         try:
@@ -219,8 +211,8 @@ def _run_native_mount_suite(
         finally:
             os.close(fd)
 
-        buf_nofsync_gbps = (actual_seq_bytes / 1e9) / t_no_fsync
-        buf_fsync_gbps = (actual_seq_bytes / 1e9) / t_with_fsync
+        buf_nofsync_gbps = (seq_bytes / 1e9) / t_no_fsync
+        buf_fsync_gbps = (seq_bytes / 1e9) / t_with_fsync
         cliff = (not mount.is_ram_backed) and (buf_nofsync_gbps / max(buf_fsync_gbps, 1e-6) >= 4.0)
 
         # 2. Warm page-cache sequential read (prime page cache once, then measure warm read)
@@ -236,7 +228,7 @@ def _run_native_mount_suite(
                 t_warm_read = max(1e-9, time.perf_counter() - t0)
         finally:
             os.close(fd)
-        warm_read_gbps = (actual_seq_bytes / 1e9) / t_warm_read
+        warm_read_gbps = (seq_bytes / 1e9) / t_warm_read
 
         # 3. True uncached O_DIRECT sequential write & cold sequential read
         odir_write_gbps: float | None = None
@@ -254,14 +246,14 @@ def _run_native_mount_suite(
                         os.write(fd, seq_view)
                     os.fsync(fd)
                     t_odir_wr = max(1e-9, time.perf_counter() - t0)
-                    _advise_dontneed(fd, actual_seq_bytes)
+                    _advise_dontneed(fd, seq_bytes)
                 finally:
                     os.close(fd)
-                odir_write_gbps = (actual_seq_bytes / 1e9) / t_odir_wr
+                odir_write_gbps = (seq_bytes / 1e9) / t_odir_wr
 
                 fd = os.open(seq_path, os.O_RDONLY | o_direct_flag)
                 try:
-                    _advise_dontneed(fd, actual_seq_bytes)
+                    _advise_dontneed(fd, seq_bytes)
                     with io.FileIO(fd, mode="rb", closefd=False) as rio:
                         t0 = time.perf_counter()
                         for _ in range(num_seq_blocks):
@@ -269,12 +261,12 @@ def _run_native_mount_suite(
                         t_cold_rd = max(1e-9, time.perf_counter() - t0)
                 finally:
                     os.close(fd)
-                cold_read_gbps = (actual_seq_bytes / 1e9) / t_cold_rd
+                cold_read_gbps = (seq_bytes / 1e9) / t_cold_rd
             else:
                 # Best-effort fadvise DONTNEED cold read fallback when filesystem rejects O_DIRECT
                 fd = os.open(seq_path, os.O_RDONLY)
                 try:
-                    _advise_dontneed(fd, actual_seq_bytes)
+                    _advise_dontneed(fd, seq_bytes)
                     with io.FileIO(fd, mode="rb", closefd=False) as rio:
                         t0 = time.perf_counter()
                         for _ in range(num_seq_blocks):
@@ -282,18 +274,12 @@ def _run_native_mount_suite(
                         t_cold_rd = max(1e-9, time.perf_counter() - t0)
                 finally:
                     os.close(fd)
-                cold_read_gbps = (actual_seq_bytes / 1e9) / t_cold_rd
+                cold_read_gbps = (seq_bytes / 1e9) / t_cold_rd
 
-        seq_view.release()
-        read_view.release()
         seq_path.unlink(missing_ok=True)
 
         # 4. Random 4 KiB & 64 KiB IOPS + Latency (Cold O_DIRECT vs Warm Page-Cache)
-        num_rand_chunks = max(1, rand_bytes // 65536)
-        actual_rand_bytes = num_rand_chunks * 65536
-        view_64k = memoryview(rand_mm)
-        view_4k = view_64k[:4096]
-
+        num_rand_chunks = rand_bytes // _RAND_CHUNK
         fd = os.open(rand_path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
         try:
             for _ in range(num_rand_chunks):
@@ -303,11 +289,9 @@ def _run_native_mount_suite(
             os.close(fd)
 
         rng = np.random.default_rng(202603)
-        max_4k_slots = max(1, actual_rand_bytes // 4096)
+        max_4k_slots = rand_bytes // 4096
         sample_ops = min(512, max_4k_slots)
-        offsets_4k = (
-            rng.choice(max_4k_slots, size=sample_ops, replace=sample_ops > max_4k_slots) * 4096
-        ).tolist()
+        offsets_4k = (rng.choice(max_4k_slots, size=sample_ops, replace=False) * 4096).tolist()
 
         # Warm 4K random read (file just written & resident in page cache)
         fd = os.open(rand_path, os.O_RDONLY)
@@ -330,7 +314,7 @@ def _run_native_mount_suite(
             rd_flags = os.O_RDONLY | (o_direct_flag if odirect_ok else 0)
             fd = os.open(rand_path, rd_flags)
             try:
-                _advise_dontneed(fd, actual_rand_bytes)
+                _advise_dontneed(fd, rand_bytes)
                 lat_us_samples: list[float] = []
                 t_total_start = time.perf_counter()
                 for off in offsets_4k:
@@ -344,13 +328,11 @@ def _run_native_mount_suite(
                 rand_4k_p99_us = round(float(np.percentile(arr_us, 99)), 2)
 
                 if 64 in fs_cfg.rand_block_sizes_kb:
-                    max_64k_slots = max(1, actual_rand_bytes // 65536)
-                    ops_64k = min(256, max_64k_slots)
+                    ops_64k = min(256, num_rand_chunks)
                     offs_64k = (
-                        rng.choice(max_64k_slots, size=ops_64k, replace=ops_64k > max_64k_slots)
-                        * 65536
+                        rng.choice(num_rand_chunks, size=ops_64k, replace=False) * _RAND_CHUNK
                     ).tolist()
-                    _advise_dontneed(fd, actual_rand_bytes)
+                    _advise_dontneed(fd, rand_bytes)
                     t0 = time.perf_counter()
                     for off in offs_64k:
                         _pread_into_aligned(fd, view_64k, int(off))
@@ -372,10 +354,6 @@ def _run_native_mount_suite(
                 finally:
                     os.close(fd)
 
-        view_4k.release()
-        view_64k.release()
-        rand_path.unlink(missing_ok=True)
-
         ratio = (
             round(warm_read_gbps / cold_read_gbps, 2)
             if (cold_read_gbps is not None and cold_read_gbps > 1e-6)
@@ -387,7 +365,7 @@ def _run_native_mount_suite(
             fstype=mount.fstype,
             engine=engine,
             is_ram_backed=mount.is_ram_backed,
-            scratch_bytes_tested=actual_seq_bytes + actual_rand_bytes,
+            scratch_bytes_tested=seq_bytes + rand_bytes,
             seq_read_4m_cold_gbps=round(cold_read_gbps, 3) if cold_read_gbps is not None else None,
             seq_read_4m_warm_gbps=round(warm_read_gbps, 3),
             warm_over_cold_read_ratio=ratio,
@@ -409,12 +387,6 @@ def _run_native_mount_suite(
             meta_unlink_files_per_s=meta_metrics["unlink"],
             gds_read_gbps=None,
         )
-    finally:
-        seq_mm.close()
-        read_mm.close()
-        rand_mm.close()
-        seq_path.unlink(missing_ok=True)
-        rand_path.unlink(missing_ok=True)
 
 
 def run_filesystem_benchmarks(
@@ -426,7 +398,6 @@ def run_filesystem_benchmarks(
     if not fs_cfg.enabled or not mounts:
         return [], []
 
-    block_bytes = _align_down(max(64 * 1024, fs_cfg.seq_block_size_kb * 1024), _ALIGN_BYTES)
     results: list[FilesystemMountResult] = []
     anomalies: list[Anomaly] = []
 
@@ -434,35 +405,41 @@ def run_filesystem_benchmarks(
         if not mount.writable:
             continue
         try:
-            seq_bytes, rand_bytes = _compute_safe_scratch_sizes(fs_cfg, mount, scratch, block_bytes)
-            meta_dir = scratch.allocate_subdir(mount.mountpoint, "meta_storm")
-            meta_metrics = _run_metadata_storm(meta_dir, fs_cfg.metadata_file_count)
-
-            res = run_fio_mount_suite(
-                fs_cfg,
-                mount,
-                scratch,
-                seq_bytes=seq_bytes,
-                rand_bytes=rand_bytes,
-                meta_metrics=meta_metrics,
-            )
-            if res is None:
-                res = _run_native_mount_suite(
+            seq_bytes, rand_bytes = _compute_safe_scratch_sizes(fs_cfg, mount.mountpoint)
+            with scratch.mount(mount.mountpoint) as root:
+                meta_metrics = _run_metadata_storm(root / "meta_storm", fs_cfg.metadata_file_count)
+                res = run_fio_mount_suite(
                     fs_cfg,
                     mount,
-                    scratch,
+                    root,
                     seq_bytes=seq_bytes,
                     rand_bytes=rand_bytes,
-                    block_bytes=block_bytes,
                     meta_metrics=meta_metrics,
                 )
-            results.append(res)
-            anomalies.extend(_evaluate_storage_anomalies(res))
-        finally:
-            # Clean the mount's scratch directory immediately after testing this mount
-            root = Path(mount.mountpoint).resolve() / scratch.dir_name
-            if root.exists():
-                shutil.rmtree(root, ignore_errors=True)
+                if res is None:
+                    res = _run_native_mount_suite(
+                        fs_cfg,
+                        mount,
+                        root,
+                        seq_bytes=seq_bytes,
+                        rand_bytes=rand_bytes,
+                        meta_metrics=meta_metrics,
+                    )
+        except OSError as exc:
+            if exc.errno not in (errno.ENOSPC, errno.EDQUOT):
+                raise
+            anomalies.append(
+                Anomaly(
+                    code="STORAGE_INSUFFICIENT_SPACE",
+                    severity="warning",
+                    target=f"fs:{mount.mountpoint}",
+                    detail=f"Skipped '{mount.mountpoint}': {exc.strerror}",
+                    remediation="Free space, check quotas or reduce the storage workload.",
+                )
+            )
+            continue
+        results.append(res)
+        anomalies.extend(_evaluate_storage_anomalies(res))
 
     return results, anomalies
 

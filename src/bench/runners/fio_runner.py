@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import json
 import subprocess
+from pathlib import Path
 from typing import Any
 
 from bench.config.schemas import FilesystemBenchConfig
 from bench.core.models import FilesystemMountResult, MountSpec
-from bench.core.scratch import ScratchManager
 from bench.runners.plugins import find_external_binary
 
 
@@ -81,7 +81,7 @@ def _extract_clat_percentile_us(direction_dict: dict[str, Any], key: str) -> flo
 def run_fio_mount_suite(
     fs_cfg: FilesystemBenchConfig,
     mount: MountSpec,
-    scratch: ScratchManager,
+    root: Path,
     *,
     seq_bytes: int,
     rand_bytes: int,
@@ -98,19 +98,9 @@ def run_fio_mount_suite(
     )
     iodepth = "16" if ioengine in ("io_uring", "libaio") else "1"
 
-    seq_file = scratch.allocate_file_path(
-        mount.mountpoint,
-        "fio_seq.bin",
-        expected_bytes=seq_bytes,
-        max_free_fraction=fs_cfg.max_free_disk_fraction,
-    )
-    rand_file = scratch.allocate_file_path(
-        mount.mountpoint,
-        "fio_rand.bin",
-        expected_bytes=rand_bytes,
-        max_free_fraction=fs_cfg.max_free_disk_fraction,
-    )
-    seq_bs_kb = max(64, fs_cfg.seq_block_size_kb)
+    seq_file = root / "fio_seq.bin"
+    rand_file = root / "fio_rand.bin"
+    seq_bs_kb = fs_cfg.seq_block_size_kb
 
     def _run_fio_args(extra_args: list[str]) -> dict[str, dict[str, float | None]] | None:
         cmd = [fio_bin, "--output-format=json", *extra_args]
@@ -278,8 +268,6 @@ def run_fio_mount_suite(
             gds_read_gbps=gds_gbps,
         )
     finally:
-        for fp in (seq_file, rand_file):
-            try:
-                fp.unlink(missing_ok=True)
-            except OSError:
-                pass
+        # Free partial fio files before a native fallback on the same mount.
+        seq_file.unlink(missing_ok=True)
+        rand_file.unlink(missing_ok=True)

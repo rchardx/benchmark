@@ -318,13 +318,11 @@ def execute_benchmark_run(
 
     free_vram = min((g.vram_free_bytes for g in l0.gpus), default=None) if l0.gpus else None
     writable_mounts = [m for m in l0.mounts if m.writable]
-    free_disk_map = {m.mountpoint: m.free_bytes for m in writable_mounts}
     supported_dtypes = _infer_supported_dtypes(l0)
 
     resolved_cfg, autoscale_notes = cfg.autoscale_for_hardware(
         free_vram_bytes=free_vram,
         free_ram_bytes=l0.cpu.free_ram_bytes,
-        free_disk_bytes_by_mount=free_disk_map or None,
         gpu_count=len(l0.gpus),
         model_spec=model_spec,
         supported_dtypes=supported_dtypes,
@@ -391,8 +389,6 @@ def execute_benchmark_run(
                         hooks.run_filesystem_benchmarks(l1_cfg.filesystem, writable_mounts, scratch)
                     )
                     anomalies.extend(fs_anoms)
-                    # Reclaim disk space immediately after storage tests finish
-                    scratch.cleanup()
 
                 stab_res: StabilityResult | None = None
                 if l1_cfg.stability.enabled and l0.gpus:
@@ -456,7 +452,6 @@ def execute_benchmark_run(
                     _log_event("L3_roofline", "stage_complete", phase="closed_loop")
         finally:
             telemetry_samples = _stop_sampler(sampler)
-            scratch.cleanup()
 
     scratch_cleaned, residual_bytes = scratch.verify_clean()
     if not scratch_cleaned:
