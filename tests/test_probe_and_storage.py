@@ -8,11 +8,12 @@ import os
 import time
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
+import pytest
 import torch
 
-from bench.config import FilesystemBenchConfig, load_benchmark_config
+from bench.config import FilesystemBenchConfig, load_benchmark_config, load_model_spec
 from bench.core import FilesystemMountResult, MountSpec, ScratchManager
 from bench.microbench.storage import run_filesystem_benchmarks
 from bench.microbench.storage.filesystem import _evaluate_storage_anomalies
@@ -20,7 +21,10 @@ from bench.probe import (
     TelemetrySampler,
     derive_cpu_theoretical_specs,
     derive_gpu_theoretical_specs,
+    discover_gpus,
     discover_mounts,
+    get_supported_dtypes_for_gpu,
+    probe_and_resolve,
     run_l0_probe,
 )
 from bench.runners import (
@@ -65,10 +69,10 @@ def test_live_l0_probe_and_telemetry_on_host() -> None:
         assert any(s.device_index == 0 for s in samples)
 
 
-def test_mock_8gpu_and_cpu_only_topologies_and_isa_derivation() -> None:
-    cfg = load_benchmark_config(suite="standard")
-
-    l0_8gpu, _ = run_l0_probe(cfg, mock_gpus=8)
+def test_blackwell_cluster_retains_mx_only_requests() -> None:
+    cfg = load_benchmark_config(suite="standard", dot_overrides=["workload.dtypes=[mxfp8,mxfp4]"])
+    l0_8gpu, resolved, _ = probe_and_resolve(cfg, load_model_spec(cfg.model_id), mock_gpus=8)
+    assert resolved.workload.dtypes == ("mxfp8", "mxfp4")
     assert l0_8gpu.backend == "cuda"
     assert len(l0_8gpu.gpus) == 8
     assert l0_8gpu.gpus[0].arch_code == "sm_103"
@@ -77,11 +81,101 @@ def test_mock_8gpu_and_cpu_only_topologies_and_isa_derivation() -> None:
     assert l0_8gpu.gpus[0].derived_dense_tflops_spec["nvfp4"] == 13500.0
     assert not any("Single GPU detected" in n for n in l0_8gpu.autoscale_notes)
 
-    l0_cpu, _ = run_l0_probe(cfg, mock_gpus=0)
+
+@pytest.mark.parametrize("hopper_index", [0, 1])
+@pytest.mark.parametrize(("free_mib", "buffer_mib"), [(1000, 100), (0, 16)])
+def test_resolution_uses_common_dtypes_and_least_free_vram(
+    hopper_index: int, free_mib: int, buffer_mib: int
+) -> None:
+    cfg = load_benchmark_config(
+        suite="standard",
+        dot_overrides=[
+            "workload.dtypes=[mxfp8,fp8_e4m3,nvfp4,bf16,mxfp4]",
+            "workload.vram_budget_fraction=0.5",
+            "workload.stats.min_cold_cache_buffer_mb=512",
+        ],
+    )
+    backend, gpus, driver = discover_gpus(mock_gpus=2)
+    gpus[hopper_index] = gpus[hopper_index].model_copy(
+        update={"name": "NVIDIA H100", "arch_code": "sm_90", "vram_free_bytes": free_mib * 1024**2}
+    )
+    with patch("bench.probe.auto_discover.discover_gpus", return_value=(backend, gpus, driver)):
+        _, resolved, _ = probe_and_resolve(cfg, load_model_spec(cfg.model_id))
+    assert resolved.workload.dtypes == ("fp8_e4m3", "bf16")
+    assert resolved.workload.stats.min_cold_cache_buffer_mb == buffer_mib
+
+
+@pytest.mark.parametrize(("available", "count"), [(True, 1), (False, 0), (False, 1), (True, 0)])
+def test_cuda_visibility_follows_runtime_not_nvml(available: bool, count: int) -> None:
+    uuid = "12345678-1234-5678-90ab-123456789abc"
+    props = SimpleNamespace(
+        name="NVIDIA H100",
+        uuid=uuid,
+        major=9,
+        minor=0,
+        multi_processor_count=132,
+        total_memory=80 * 1024**3,
+    )
+    nvml = MagicMock()
+    nvml.nvmlDeviceGetCount.return_value = 2
+    nvml.nvmlDeviceGetHandleByIndex.side_effect = ["hidden", "visible"]
+    nvml.nvmlDeviceGetHandleByUUID.return_value = "visible"
+    nvml.nvmlDeviceGetUUID.return_value = f"GPU-{uuid}"
+    nvml.nvmlDeviceGetPowerManagementLimit.side_effect = {"hidden": 300000, "visible": 700000}.get
+    with (
+        patch.dict("sys.modules", pynvml=nvml),
+        patch.object(torch.version, "hip", None, create=True),
+        patch.object(torch.cuda, "is_available", return_value=available),
+        patch.object(torch.cuda, "device_count", return_value=count),
+        patch.object(torch.cuda, "get_device_properties", return_value=props),
+        patch.object(torch.cuda, "mem_get_info", return_value=(0, props.total_memory)),
+    ):
+        backend, gpus, _ = discover_gpus()
+    if not available or not count:
+        assert backend == "cpu" and not gpus
+        return
+    assert backend == "cuda"
+    (gpu,) = gpus
+    assert (gpu.index, gpu.vram_free_bytes, gpu.power_limit_watts) == (0, 0, 700.0)
+    nvml.nvmlDeviceGetHandleByUUID.assert_called_once_with(f"GPU-{uuid}")
+
+
+def test_rocm_visibility_uses_runtime_device_and_management_handle() -> None:
+    props = SimpleNamespace(
+        name="AMD Instinct MI250", gcnArchName="gfx90a:xnack-", multi_processor_count=104
+    )
+    smi = MagicMock()
+    smi.amdsmi_get_processor_handles.return_value = ["hidden", "visible"]
+    smi.amdsmi_get_gpu_device_uuid.return_value = "visible-uuid"
+    with (
+        patch.dict("sys.modules", amdsmi=smi),
+        patch.object(torch.version, "hip", "6.4", create=True),
+        patch.object(torch.cuda, "is_available", return_value=True),
+        patch.object(torch.cuda, "device_count", return_value=1),
+        patch.object(torch.cuda, "get_device_properties", return_value=props),
+        patch.object(torch.cuda, "mem_get_info", return_value=(0, 64 * 1024**3)),
+        patch.object(torch.cuda, "_get_amdsmi_handler", return_value="visible", create=True),
+    ):
+        backend, gpus, _ = discover_gpus()
+    (gpu,) = gpus
+    assert (backend, gpu.arch_code, gpu.vram_free_bytes) == ("rocm", "gfx90a", 0)
+    smi.amdsmi_get_gpu_device_uuid.assert_called_once_with("visible")
+
+
+def test_cpu_only_resolution_disables_gpu_stages() -> None:
+    cfg = load_benchmark_config(suite="standard", dot_overrides=["stages.l1_micro.run_gpu=false"])
+    l0_cpu, resolved, _ = probe_and_resolve(cfg, load_model_spec(cfg.model_id), mock_gpus=0)
+    micro = resolved.stages.l1_micro
+    assert not (
+        micro.run_gpu or micro.run_interconnect or micro.run_collectives or micro.stability.enabled
+    )
     assert l0_cpu.backend == "cpu"
     assert l0_cpu.gpus == []
     assert any("No GPU detected" in n for n in l0_cpu.autoscale_notes)
 
+
+def test_amd_gpu_and_cpu_isa_derivation() -> None:
+    assert get_supported_dtypes_for_gpu("gfx90a", "amd") == {"fp64", "fp32", "bf16", "fp16"}
     mi_bw, mi_tf = derive_gpu_theoretical_specs(
         vendor="amd",
         name="AMD Instinct MI355X",

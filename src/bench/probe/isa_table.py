@@ -355,7 +355,9 @@ def _compute_pin_bw_gbps(
 
 
 def _normalize_arch_key(arch_code: str, vendor: str) -> str:
-    code = arch_code.lower().rstrip("a")
+    code = arch_code.lower()
+    if vendor == "nvidia":
+        code = code.removesuffix("a")
     if code in _ARCH_DENSE_FLOPS_PER_CLK_PER_UNIT:
         return code
     if code.startswith("sm_10"):
@@ -369,8 +371,6 @@ def _normalize_arch_key(arch_code: str, vendor: str) -> str:
     if code.startswith("gfx95"):
         return "gfx950"
     if code.startswith("gfx94"):
-        return "gfx942"
-    if vendor == "amd":
         return "gfx942"
     return code
 
@@ -461,7 +461,10 @@ def get_supported_dtypes_for_gpu(arch_code: str, vendor: str) -> set[str]:
     if vendor == "nvidia":
         base.add("tf32")
     ops = _ARCH_DENSE_FLOPS_PER_CLK_PER_UNIT.get(key, {})
-    return base | set(ops.keys())
+    # Blackwell also supports MX formats without a separate peak in the table.
+    if "nvfp4" in ops:
+        base.update({"mxfp8", "mxfp4"})
+    return base | set(ops)
 
 
 def get_supported_dtypes_for_hardware(

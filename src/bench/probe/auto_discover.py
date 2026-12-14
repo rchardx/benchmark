@@ -14,7 +14,7 @@ from typing import Any, Literal
 import cpuinfo
 import psutil
 
-from bench.config import BenchmarkConfig, load_model_spec
+from bench.config import BenchmarkConfig, ModelSpec, load_model_spec
 from bench.core.models import (
     Anomaly,
     BackendName,
@@ -257,7 +257,7 @@ def discover_gpus(
     *,
     mock_gpus: int | None = None,
 ) -> tuple[BackendName, list[GpuSpec], str | None]:
-    """Discover all GPUs across CUDA/NVML, ROCm/AMDSMI, or synthetic mock topologies."""
+    """Discover runtime-visible GPUs and enrich them with optional management data."""
     if mock_gpus is not None:
         if mock_gpus <= 0:
             return "cpu", [], None
@@ -304,39 +304,21 @@ def discover_gpus(
             )
         return "cuda", specs, "mock-driver"
 
-    torch_mod: Any = None
-    torch_has_gpu = False
-    is_rocm_torch = False
-    try:
-        import torch
+    import torch
 
-        torch_mod = torch
-        torch_has_gpu = bool(torch.cuda.is_available() and torch.cuda.device_count() > 0)
-        is_rocm_torch = bool(getattr(torch.version, "hip", None))
-    except (ImportError, OSError, RuntimeError, AttributeError):
-        torch_mod = None
-
-    if is_rocm_torch:
-        gpus, drv = _discover_rocm_gpus(torch_mod)
-        if gpus:
-            return "rocm", gpus, drv
-
-    cuda_gpus, cuda_drv = _discover_cuda_gpus(torch_mod if torch_has_gpu else None)
-    if cuda_gpus:
-        return "cuda", cuda_gpus, cuda_drv
-
-    rocm_gpus, rocm_drv = _discover_rocm_gpus(torch_mod if torch_has_gpu else None)
-    if rocm_gpus:
-        return "rocm", rocm_gpus, rocm_drv
-
-    return "cpu", [], None
+    count = torch.cuda.device_count() if torch.cuda.is_available() else 0
+    if not count:
+        return "cpu", [], None
+    if torch.version.hip:
+        gpus, drv = _discover_rocm_gpus(torch.cuda, count)
+        return "rocm", gpus, drv
+    gpus, drv = _discover_cuda_gpus(torch.cuda, count)
+    return "cuda", gpus, drv
 
 
-def _discover_cuda_gpus(torch_mod: Any) -> tuple[list[GpuSpec], str | None]:
-    nvml_ok = False
+def _discover_cuda_gpus(cuda: Any, count: int) -> tuple[list[GpuSpec], str | None]:
     pynvml: Any = None
     driver_ver: str | None = None
-    nvml_count = 0
     nvml_errs: tuple[type[BaseException], ...] = (
         ImportError,
         OSError,
@@ -352,17 +334,10 @@ def _discover_cuda_gpus(torch_mod: Any) -> tuple[list[GpuSpec], str | None]:
             nvml_errs = (nvml_exc, *nvml_errs)
         _pynvml.nvmlInit()
         pynvml = _pynvml
-        nvml_ok = True
         raw_drv = pynvml.nvmlSystemGetDriverVersion()
         driver_ver = raw_drv.decode("utf-8") if isinstance(raw_drv, bytes) else str(raw_drv)
-        nvml_count = int(pynvml.nvmlDeviceGetCount())
     except nvml_errs:
-        nvml_ok = False
-
-    torch_count = int(torch_mod.cuda.device_count()) if torch_mod is not None else 0
-    count = max(torch_count, nvml_count)
-    if count == 0:
-        return [], driver_ver
+        pynvml = None
 
     def _nvml_try(fn: Any, *args: Any) -> Any:
         try:
@@ -373,43 +348,19 @@ def _discover_cuda_gpus(torch_mod: Any) -> tuple[list[GpuSpec], str | None]:
 
     specs: list[GpuSpec] = []
     for idx in range(count):
-        props = (
-            torch_mod.cuda.get_device_properties(idx)
-            if (torch_mod is not None and idx < torch_count)
-            else None
-        )
+        props = cuda.get_device_properties(idx)
+        # Runtime ordinals can be reordered independently of NVML.
         handle = (
-            _nvml_try(pynvml.nvmlDeviceGetHandleByIndex, idx)
-            if (nvml_ok and idx < nvml_count)
+            _nvml_try(pynvml.nvmlDeviceGetHandleByUUID, f"GPU-{props.uuid}")
+            if pynvml is not None
             else None
         )
-
-        name = (
-            props.name
-            if props is not None
-            else str(_nvml_try(pynvml.nvmlDeviceGetName, handle) or f"NVIDIA GPU {idx}")
-        )
-        major: int | None = int(props.major) if props is not None else None
-        minor: int | None = int(props.minor) if props is not None else None
-        if (major is None or minor is None) and handle is not None:
-            cc = _nvml_try(pynvml.nvmlDeviceGetCudaComputeCapability, handle)
-            if isinstance(cc, tuple) and len(cc) == 2:
-                major, minor = int(cc[0]), int(cc[1])
-
-        arch_code = f"sm_{major}{minor}" if (major is not None and minor is not None) else "unknown"
-        comp_cap = f"{major}.{minor}" if (major is not None and minor is not None) else None
-        sm_count = int(props.multi_processor_count) if props is not None else 0
-        l2_bytes = int(getattr(props, "L2_cache_size", 0) or 0) if props is not None else 0
-
-        vram_total = int(props.total_memory) if props is not None else 0
-        vram_free = vram_total
-        if torch_mod is not None and idx < torch_count:
-            try:
-                free_b, total_b = torch_mod.cuda.mem_get_info(idx)
-                vram_free = int(free_b)
-                vram_total = int(total_b)
-            except (RuntimeError, OSError, ValueError):
-                vram_free = vram_total
+        name = props.name
+        arch_code = f"sm_{props.major}{props.minor}"
+        comp_cap = f"{props.major}.{props.minor}"
+        sm_count = int(props.multi_processor_count)
+        l2_bytes = int(getattr(props, "L2_cache_size", 0) or 0)
+        vram_free, vram_total = cuda.mem_get_info(idx)
 
         uuid: str | None = None
         pci_bus_id: str | None = None
@@ -437,10 +388,6 @@ def _discover_cuda_gpus(torch_mod: Any) -> tuple[list[GpuSpec], str | None]:
                     if isinstance(raw_bdf, bytes)
                     else (str(raw_bdf) if raw_bdf else None)
                 )
-            mem_info = _nvml_try(pynvml.nvmlDeviceGetMemoryInfo, handle)
-            if mem_info is not None and vram_total == 0:
-                vram_total = int(mem_info.total)
-                vram_free = int(mem_info.free)
             bw = _nvml_try(pynvml.nvmlDeviceGetMemoryBusWidth, handle)
             bus_width = int(bw) if bw is not None else None
             sc = _nvml_try(pynvml.nvmlDeviceGetMaxClockInfo, handle, pynvml.NVML_CLOCK_SM)
@@ -525,9 +472,8 @@ def _discover_cuda_gpus(torch_mod: Any) -> tuple[list[GpuSpec], str | None]:
     return specs, driver_ver
 
 
-def _discover_rocm_gpus(torch_mod: Any) -> tuple[list[GpuSpec], str | None]:
+def _discover_rocm_gpus(cuda: Any, count: int) -> tuple[list[GpuSpec], str | None]:
     amdsmi: Any = None
-    handles: list[Any] = []
     driver_ver: str | None = None
     amd_errs: tuple[type[BaseException], ...] = (
         ImportError,
@@ -542,14 +488,9 @@ def _discover_rocm_gpus(torch_mod: Any) -> tuple[list[GpuSpec], str | None]:
         amd_exc = getattr(_amdsmi, "AmdSmiException", None)
         if isinstance(amd_exc, type) and issubclass(amd_exc, BaseException):
             amd_errs = (amd_exc, *amd_errs)
-        _amdsmi.amdsmi_init()
         amdsmi = _amdsmi
-        handles = list(amdsmi.amdsmi_get_processor_handles())
-        drv_info = amdsmi.amdsmi_get_gpu_driver_info(handles[0]) if handles else None
-        if isinstance(drv_info, dict):
-            driver_ver = str(drv_info.get("driver_version") or "") or None
     except amd_errs:
-        handles = []
+        amdsmi = None
 
     def _amd_try(fn: Any, *args: Any) -> Any:
         try:
@@ -557,42 +498,18 @@ def _discover_rocm_gpus(torch_mod: Any) -> tuple[list[GpuSpec], str | None]:
         except amd_errs:
             return None
 
-    torch_count = (
-        int(torch_mod.cuda.device_count())
-        if (torch_mod is not None and getattr(torch_mod.version, "hip", None))
-        else 0
-    )
-    count = max(torch_count, len(handles))
-    if count == 0:
-        return [], driver_ver
-
     specs: list[GpuSpec] = []
     for idx in range(count):
-        props = (
-            torch_mod.cuda.get_device_properties(idx)
-            if (torch_mod is not None and idx < torch_count)
-            else None
-        )
-        handle = handles[idx] if idx < len(handles) else None
-
-        name = props.name if props is not None else f"AMD Instinct GPU {idx}"
-        gcn_arch = str(getattr(props, "gcnArchName", "") or "").split(":")[0] if props else ""
-        arch_code = gcn_arch or "gfx942"
-        cu_count = int(props.multi_processor_count) if props is not None else 0
-        llc_bytes = int(getattr(props, "L2_cache_size", 0) or 0) if props is not None else 0
+        props = cuda.get_device_properties(idx)
+        name = props.name
+        arch_code = str(getattr(props, "gcnArchName", "") or "").split(":")[0] or "unknown"
+        cu_count = int(props.multi_processor_count)
+        llc_bytes = int(getattr(props, "L2_cache_size", 0) or 0)
         if "mi355" in name.lower() or "mi350" in name.lower() or "mi300" in name.lower():
             # Include 256 MiB Infinity Cache (MALL) when PyTorch reports per-XCD L2 only
             llc_bytes = max(llc_bytes, 256 * 1024 * 1024)
 
-        vram_total = int(props.total_memory) if props is not None else 0
-        vram_free = vram_total
-        if torch_mod is not None and idx < torch_count:
-            try:
-                free_b, total_b = torch_mod.cuda.mem_get_info(idx)
-                vram_free = int(free_b)
-                vram_total = int(total_b)
-            except (RuntimeError, OSError, ValueError):
-                vram_free = vram_total
+        vram_free, vram_total = cuda.mem_get_info(idx)
 
         uuid: str | None = None
         pci_bdf: str | None = None
@@ -600,10 +517,13 @@ def _discover_rocm_gpus(torch_mod: Any) -> tuple[list[GpuSpec], str | None]:
         part_mode: str | None = None
         pwr_cap_w: float | None = None
 
-        if handle is not None and amdsmi is not None:
-            asic = _amd_try(amdsmi.amdsmi_get_gpu_asic_info, handle)
-            if isinstance(asic, dict) and asic.get("market_name") and props is None:
-                name = str(asic["market_name"])
+        # Let PyTorch map HIP visibility masks to management handles.
+        handle = _amd_try(lambda i: cuda._get_amdsmi_handler(i), idx) if amdsmi else None
+        if handle is not None:
+            if idx == 0:
+                drv_info = _amd_try(amdsmi.amdsmi_get_gpu_driver_info, handle)
+                if isinstance(drv_info, dict):
+                    driver_ver = str(drv_info.get("driver_version") or "") or None
             raw_uuid = _amd_try(amdsmi.amdsmi_get_gpu_device_uuid, handle)
             uuid = str(raw_uuid) if raw_uuid is not None else None
             raw_bdf = _amd_try(amdsmi.amdsmi_get_gpu_bdf_id, handle)
@@ -930,12 +850,12 @@ def _evaluate_l0_anomalies(
     return anomalies
 
 
-def run_l0_probe(
+def _discover_hardware(
     cfg: BenchmarkConfig,
     *,
     mock_gpus: int | None = None,
 ) -> tuple[L0ProbeResult, list[Anomaly]]:
-    """Execute complete hardware-agnostic L0 discovery, environment fingerprinting, and autoscaling preview."""
+    """Collect hardware and environment data before resolving the workload."""
     cfg.enforce_offline_env()
     cpu = discover_cpu()
     backend, gpus, driver_ver = discover_gpus(mock_gpus=mock_gpus)
@@ -951,17 +871,6 @@ def run_l0_probe(
         gpu_driver_version=driver_ver,
     )
 
-    supported_dtypes = get_supported_dtypes_for_hardware(backend, gpus, cpu)
-    min_free_vram = min((g.vram_free_bytes for g in gpus), default=None)
-    model_spec = load_model_spec(cfg.model_id)
-    _, autoscale_notes = cfg.autoscale_for_hardware(
-        free_vram_bytes=min_free_vram,
-        free_ram_bytes=cpu.free_ram_bytes,
-        gpu_count=len(gpus),
-        model_spec=model_spec,
-        supported_dtypes=supported_dtypes,
-    )
-
     anomalies = _evaluate_l0_anomalies(cpu, gpus, nics, fingerprint)
     result = L0ProbeResult(
         timestamp_utc=datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -971,6 +880,28 @@ def run_l0_probe(
         mounts=mounts,
         nics=nics,
         fingerprint=fingerprint,
-        autoscale_notes=autoscale_notes,
     )
     return result, anomalies
+
+
+def probe_and_resolve(
+    cfg: BenchmarkConfig, model_spec: ModelSpec, *, mock_gpus: int | None = None
+) -> tuple[L0ProbeResult, BenchmarkConfig, list[Anomaly]]:
+    """Resolve the workload once using the same L0 snapshot for preview and execution."""
+    l0, anomalies = _discover_hardware(cfg, mock_gpus=mock_gpus)
+    resolved, l0.autoscale_notes = cfg.autoscale_for_hardware(
+        free_vram_bytes=min((gpu.vram_free_bytes for gpu in l0.gpus), default=None),
+        free_ram_bytes=l0.cpu.free_ram_bytes,
+        gpu_count=len(l0.gpus),
+        model_spec=model_spec,
+        supported_dtypes=get_supported_dtypes_for_hardware(l0.backend, l0.gpus, l0.cpu),
+    )
+    return l0, resolved, anomalies
+
+
+def run_l0_probe(
+    cfg: BenchmarkConfig, *, mock_gpus: int | None = None
+) -> tuple[L0ProbeResult, list[Anomaly]]:
+    """Preview the hardware and any workload adjustments without running benchmarks."""
+    l0, _, anomalies = probe_and_resolve(cfg, load_model_spec(cfg.model_id), mock_gpus=mock_gpus)
+    return l0, anomalies

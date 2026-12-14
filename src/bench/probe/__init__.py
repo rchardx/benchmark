@@ -5,6 +5,7 @@ from bench.probe.auto_discover import (
     discover_gpus,
     discover_mounts,
     discover_nics,
+    probe_and_resolve,
     run_l0_probe,
 )
 from bench.probe.fingerprint import collect_environment_fingerprint
@@ -27,5 +28,6 @@ __all__ = [
     "discover_nics",
     "get_supported_dtypes_for_gpu",
     "get_supported_dtypes_for_hardware",
+    "probe_and_resolve",
     "run_l0_probe",
 ]

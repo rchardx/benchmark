@@ -1,4 +1,4 @@
-"""Tests for Wave-2 Track D: orchestrator, Rich/Markdown/Plotly reporting, Parquet export, compare, and CLI."""
+"""Tests for the orchestrator, offline reports, artifact export, comparison, and CLI."""
 
 from __future__ import annotations
 
@@ -12,12 +12,14 @@ import pytest
 from typer.testing import CliRunner
 
 import bench.cli.main as cli_main
+from bench import llmbench, opbench, roofline
 from bench.config import (
     BenchmarkConfig,
     load_benchmark_config,
     load_model_spec,
     load_reference_card,
 )
+from bench.core import orchestrator
 from bench.core.models import (
     Anomaly,
     BatchSearch,
@@ -46,7 +48,6 @@ from bench.core.models import (
     OpBenchRow,
     PredictedWorkloadPoint,
     RidgePoint,
-    RunManifest,
     StabilityResult,
     TelemetrySample,
     TimingSummary,
@@ -55,14 +56,15 @@ from bench.core.models import (
     WaterfallBuckets,
     inference_key,
 )
-from bench.core.orchestrator import StageRunners, execute_benchmark_run
+from bench.core.orchestrator import execute_benchmark_run
+from bench.microbench import suite as microbench
+from bench.probe import TelemetrySampler, auto_discover, run_l0_probe
 from bench.reporting import (
     MAX_AGENT_DIGEST_BYTES,
     compare_run_to_reference,
     compare_runs,
     export_run_bundle,
     load_run_bundle,
-    make_agent_digest,
     render_comparison_terminal,
     render_probe_summary,
     render_run_dashboard,
@@ -73,8 +75,10 @@ def _sample_timing(p50: float) -> TimingSummary:
     return TimingSummary.from_samples_ms([p50 * 0.99, p50, p50, p50 * 1.02], warmup_iters=5)
 
 
-def _make_dp8_stage_runners(tmp_mount: Path, *, with_warning: bool = True) -> StageRunners:
-    def _l0(_cfg: BenchmarkConfig) -> tuple[L0ProbeResult, list[Anomaly]]:
+def _mock_dp8(
+    monkeypatch: pytest.MonkeyPatch, tmp_mount: Path, *, with_warning: bool = False
+) -> None:
+    def _l0(_cfg: BenchmarkConfig, *, mock_gpus: int | None) -> tuple[L0ProbeResult, list[Anomaly]]:
         gpus = [
             GpuSpec(
                 index=i,
@@ -155,23 +159,20 @@ def _make_dp8_stage_runners(tmp_mount: Path, *, with_warning: bool = True) -> St
         )
         return l0, []
 
-    class _FakeSampler:
-        def __init__(self, hz: int) -> None:
-            self.hz = hz
-            self.stage = "init"
+    class _FakeSampler(TelemetrySampler):
+        def start(self) -> None:
+            self.stages: list[str] = []
 
         def set_stage(self, stage: str) -> None:
-            self.stage = stage
+            self.stages.append(stage)
 
-        def start(self) -> None:
-            pass
-
-        def stop(self) -> list[TelemetrySample]:
+        @property
+        def samples(self) -> list[TelemetrySample]:
             return [
                 TelemetrySample(
                     timestamp_s=0.1 * i,
                     device_index=0,
-                    stage=self.stage,
+                    stage=stage,
                     sm_clock_mhz=1980.0 - i,
                     power_watts=1042.0,
                     temp_c=61.0 + 0.2 * i,
@@ -179,7 +180,7 @@ def _make_dp8_stage_runners(tmp_mount: Path, *, with_warning: bool = True) -> St
                     util_pct=96.0,
                     cpu_util_pct=18.0,
                 )
-                for i in range(6)
+                for i, stage in enumerate(self.stages)
             ]
 
     def _cpu(_cfg: BenchmarkConfig, _l0: L0ProbeResult) -> CpuMicroResult:
@@ -552,29 +553,29 @@ def _make_dp8_stage_runners(tmp_mount: Path, *, with_warning: bool = True) -> St
             [],
         )
 
-    return StageRunners(
-        run_l0_probe=_l0,
-        telemetry_factory=_FakeSampler,
-        run_cpu_microbench=_cpu,
-        run_gpu_microbench=_gpu,
-        run_interconnect_microbench=_ic,
-        run_collectives_microbench=_coll,
-        run_filesystem_benchmarks=_fs,
-        run_stability_microbench=_stab,
-        run_l2_opbench=_l2,
-        run_l3_roofline=_l3,
-        run_l4_llmbench=_l4,
-    )
+    monkeypatch.setattr(auto_discover, "_discover_hardware", _l0)
+    monkeypatch.setattr(orchestrator, "TelemetrySampler", _FakeSampler)
+    monkeypatch.setattr(microbench, "run_cpu_microbench", _cpu)
+    monkeypatch.setattr(microbench, "run_gpu_microbench", _gpu)
+    monkeypatch.setattr(microbench, "run_interconnect_microbench", _ic)
+    monkeypatch.setattr(microbench, "run_collectives_microbench", _coll)
+    monkeypatch.setattr(microbench, "run_filesystem_benchmarks", _fs)
+    monkeypatch.setattr(microbench, "run_stability_microbench", _stab)
+    monkeypatch.setattr(opbench, "run_l2_opbench", _l2)
+    monkeypatch.setattr(roofline, "run_l3_roofline", _l3)
+    monkeypatch.setattr(llmbench, "run_l4_llmbench", _l4)
 
 
-def test_orchestrator_full_export_and_offline_html_parquet(tmp_path: Path) -> None:
+def test_orchestrator_full_export_and_offline_html_parquet(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     mount_dir = tmp_path / "mount_nvme"
     mount_dir.mkdir()
     out_dir = tmp_path / "runs"
 
     cfg = load_benchmark_config(suite="quick", output_dir=out_dir)
-    runners = _make_dp8_stage_runners(mount_dir, with_warning=True)
-    bundle, run_dir = execute_benchmark_run(cfg, json_mode=True, runners=runners)
+    _mock_dp8(monkeypatch, mount_dir, with_warning=True)
+    bundle, run_dir = execute_benchmark_run(cfg, json_mode=True)
 
     assert bundle.digest.exit_code == int(ExitCode.COMPLETED_WITH_WARNINGS)
     assert bundle.digest.scratch_cleaned is True
@@ -757,17 +758,24 @@ def test_orchestrator_full_export_and_offline_html_parquet(tmp_path: Path) -> No
     assert times["AllReduce_3441150000"] == (None, 7.613)
     assert times["AllReduce_26214400"] == (pytest.approx(0.07123), None)
     assert metrics_tbl.num_rows >= 8
-    assert telem_tbl.num_rows == 6
+    assert telem_tbl["stage"].to_pylist() == [
+        "L1_micro",
+        "L1_filesystem",
+        "L1_stability",
+        "L2_opbench",
+        "L4_llmbench",
+        "L3_roofline",
+    ]
 
 
-def test_batch_search_preserves_presets_and_reports_observed_results(tmp_path: Path) -> None:
+def test_batch_search_preserves_presets_and_reports_observed_results(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     cfg = load_benchmark_config(suite="quick", output_dir=tmp_path / "runs")
-    runners = _make_dp8_stage_runners(tmp_path, with_warning=False)
-    assert runners.run_l0_probe is not None and runners.run_l4_llmbench is not None
-    l0, _ = runners.run_l0_probe(cfg)
-    l4, _ = runners.run_l4_llmbench(cfg, load_model_spec(), l0, None)
-    assert runners.run_gpu_microbench is not None
-    gpu = runners.run_gpu_microbench(cfg, l0)
+    _mock_dp8(monkeypatch, tmp_path)
+    l0, _ = run_l0_probe(cfg)
+    l4, _ = llmbench.run_l4_llmbench(cfg, load_model_spec(), l0, None)
+    gpu = microbench.run_gpu_microbench(cfg, l0)
     assert gpu is not None
     gpu.mamf_sweeps["nvfp4"] = GemmSweep(
         samples=[
@@ -777,7 +785,7 @@ def test_batch_search_preserves_presets_and_reports_observed_results(tmp_path: P
         target_m=4096,
         stop_reason="size_limit",
     )
-    runners.run_gpu_microbench = lambda *_: gpu
+    monkeypatch.setattr(microbench, "run_gpu_microbench", lambda *_: gpu)
     l4.train_rows = l4.train_rows[:1]
     l4.train_rows[0].batch_search = BatchSearch(
         target_batch=None, tested_batches=[16], stop_reason="missing_baseline"
@@ -798,7 +806,7 @@ def test_batch_search_preserves_presets_and_reports_observed_results(tmp_path: P
         if extra.phase == "prefill":
             extra.ttft_p50_ms = 37.23
         l4.infer_rows.append(extra)
-    runners.run_l4_llmbench = lambda *_: (l4, [])
+    monkeypatch.setattr(llmbench, "run_l4_llmbench", lambda *_: (l4, []))
     prediction = PredictedWorkloadPoint(
         workload_type="prefill",
         dtype=prefill.dtype,
@@ -821,8 +829,8 @@ def test_batch_search_preserves_presets_and_reports_observed_results(tmp_path: P
         {"world_size": 8},
     ):
         assert l3.match_inference(prefill.model_copy(update=change)) is None
-    runners.run_l3_roofline = lambda *_: (l3, [])
-    bundle, run_dir = execute_benchmark_run(cfg, json_mode=True, runners=runners)
+    monkeypatch.setattr(roofline, "run_l3_roofline", lambda *_: (l3, []))
+    bundle, run_dir = execute_benchmark_run(cfg, json_mode=True)
 
     for name in ("summary.md", "report.html"):
         text = (run_dir / name).read_text(encoding="utf-8")
@@ -852,13 +860,15 @@ def test_batch_search_preserves_presets_and_reports_observed_results(tmp_path: P
     assert adaptive["predicted_ms"] is adaptive["prediction_error_pct"] is None
 
 
-def test_training_export_without_measured_ceilings(tmp_path: Path) -> None:
+def test_training_export_without_measured_ceilings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     cfg = load_benchmark_config(
         suite="quick",
         output_dir=tmp_path / "runs",
         dot_overrides=("stages.l1_micro.enabled=false", "stages.l2_opbench.enabled=false"),
     )
-    runners = _make_dp8_stage_runners(tmp_path, with_warning=False)
+    _mock_dp8(monkeypatch, tmp_path)
     row = TrainRow(
         dtype="bf16",
         parallel_mode="ddp",
@@ -875,9 +885,9 @@ def test_training_export_without_measured_ceilings(tmp_path: Path) -> None:
         achieved_tflops_per_gpu=1125.0,
         spec_mfu_pct=50.0,
     )
-    runners.run_l4_llmbench = lambda *_: (L4LLMResult(train_rows=[row]), [])
-    runners.run_l3_roofline = lambda *_: (L3RooflineResult(), [])
-    bundle, run_dir = execute_benchmark_run(cfg, json_mode=True, runners=runners)
+    monkeypatch.setattr(llmbench, "run_l4_llmbench", lambda *_: (L4LLMResult(train_rows=[row]), []))
+    monkeypatch.setattr(roofline, "run_l3_roofline", lambda *_: (L3RooflineResult(), []))
+    bundle, run_dir = execute_benchmark_run(cfg, json_mode=True)
 
     assert bundle.l1 is None
     digest = json.loads((run_dir / "agent_digest.json").read_bytes())
@@ -898,15 +908,11 @@ def test_training_export_without_measured_ceilings(tmp_path: Path) -> None:
     assert '<div class="kpi-sub">No GPU</div>' not in html
 
 
-def test_agent_digest_size_cap_under_anomaly_flood(tmp_path: Path) -> None:
-    mount_dir = tmp_path / "m"
-    mount_dir.mkdir()
-    cfg = load_benchmark_config(suite="quick", output_dir=tmp_path / "runs")
-    bundle, _ = execute_benchmark_run(
-        cfg,
-        json_mode=True,
-        runners=_make_dp8_stage_runners(mount_dir, with_warning=False),
-    )
+def test_agent_digest_size_cap_under_anomaly_flood(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _mock_dp8(monkeypatch, tmp_path)
+    cfg = load_benchmark_config(suite="micro-only", output_dir=tmp_path / "runs")
     many_anomalies = [
         Anomaly(
             code=f"WARN_{i:02d}",
@@ -917,48 +923,29 @@ def test_agent_digest_size_cap_under_anomaly_flood(tmp_path: Path) -> None:
         )
         for i in range(30)
     ]
-    flooded_digest = make_agent_digest(
-        run_id="flood_test",
-        status="completed_with_warnings",
-        exit_code=2,
-        duration_seconds=3.2,
-        scratch_cleaned=True,
-        residual_scratch_bytes=0,
-        l0=bundle.l0,
-        l1=bundle.l1,
-        l2=bundle.l2,
-        l3=bundle.l3,
-        l4=bundle.l4,
-        anomalies=many_anomalies,
+    monkeypatch.setattr(
+        roofline, "run_l3_roofline", lambda *_: (L3RooflineResult(), many_anomalies)
     )
-    flooded_bundle = bundle.model_copy(
-        update={
-            "manifest": RunManifest(
-                run_id="flood_test",
-                created_at_utc="2026-12-13T00:00:00Z",
-                config_sha256="a" * 64,
-                resolved_config={},
-                fingerprint=bundle.l0.fingerprint,
-            ),
-            "anomalies": many_anomalies,
-            "digest": flooded_digest,
-        }
-    )
-    flooded_dir = export_run_bundle(flooded_bundle, tmp_path / "runs")
-    assert len((flooded_dir / "agent_digest.json").read_bytes()) < MAX_AGENT_DIGEST_BYTES
-    # Full results.json still retains all 30 anomalies!
-    reloaded = load_run_bundle(flooded_dir)
-    assert len(reloaded.anomalies) == 30
+    bundle, run_dir = execute_benchmark_run(cfg, json_mode=True)
+    assert len((run_dir / "agent_digest.json").read_bytes()) < MAX_AGENT_DIGEST_BYTES
+    assert load_run_bundle(run_dir).anomalies == many_anomalies
+    assert bundle.l4 is None
+    events = [json.loads(line) for line in (run_dir / "events.jsonl").read_text().splitlines()]
+    assert [e["event"] for e in events if e["stage"] == "L3_roofline"] == [
+        "stage_start",
+        "stage_complete",
+    ]
 
 
-def test_compare_runs_env_drift_and_reference_catalog(tmp_path: Path) -> None:
+def test_compare_runs_env_drift_and_reference_catalog(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     mount_dir = tmp_path / "m"
     mount_dir.mkdir()
     out_dir = tmp_path / "runs"
     cfg = load_benchmark_config(suite="quick", output_dir=out_dir, run_name="run_a")
-    bundle_a, dir_a = execute_benchmark_run(
-        cfg, json_mode=True, runners=_make_dp8_stage_runners(mount_dir)
-    )
+    _mock_dp8(monkeypatch, mount_dir, with_warning=True)
+    bundle_a, dir_a = execute_benchmark_run(cfg, json_mode=True)
 
     # Build a second run bundle with powersave governor drift and lower STREAM BW
     l0_b = bundle_a.l0.model_copy(
@@ -1024,11 +1011,7 @@ def test_typer_cli_commands_and_exit_codes(tmp_path: Path, monkeypatch: pytest.M
     assert doc_json["optional_packages"]["cuda.core"] is False
 
     # 2. Healthy run -> exit code 0
-    monkeypatch.setattr(
-        cli_main,
-        "_TEST_STAGE_RUNNERS",
-        _make_dp8_stage_runners(mount_dir, with_warning=False),
-    )
+    _mock_dp8(monkeypatch, mount_dir, with_warning=False)
     res_probe_ok = runner.invoke(cli_main.app, ["probe", "--json"])
     assert res_probe_ok.exit_code == int(ExitCode.HEALTHY)
     probe_data = json.loads(res_probe_ok.stdout)
@@ -1049,11 +1032,7 @@ def test_typer_cli_commands_and_exit_codes(tmp_path: Path, monkeypatch: pytest.M
     assert healthy_dir.parent == out_dir and "healthy_node" in healthy_dir.name
 
     # 3. Warning run -> exit code 2
-    monkeypatch.setattr(
-        cli_main,
-        "_TEST_STAGE_RUNNERS",
-        _make_dp8_stage_runners(mount_dir, with_warning=True),
-    )
+    _mock_dp8(monkeypatch, mount_dir, with_warning=True)
     res_run_warn = runner.invoke(
         cli_main.app,
         [
