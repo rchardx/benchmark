@@ -953,12 +953,10 @@ def run_l0_probe(
 
     supported_dtypes = get_supported_dtypes_for_hardware(backend, gpus, cpu)
     min_free_vram = min((g.vram_free_bytes for g in gpus), default=None)
-    free_disk_map = {m.mountpoint: m.free_bytes for m in mounts if m.writable}
     model_spec = load_model_spec(cfg.model_id)
     _, autoscale_notes = cfg.autoscale_for_hardware(
         free_vram_bytes=min_free_vram,
         free_ram_bytes=cpu.free_ram_bytes,
-        free_disk_bytes_by_mount=free_disk_map or None,
         gpu_count=len(gpus),
         model_spec=model_spec,
         supported_dtypes=supported_dtypes,

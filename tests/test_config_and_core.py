@@ -135,11 +135,10 @@ def test_autoscale_for_small_gpu_cpu_and_multi_gpu_cluster() -> None:
     std_cfg = load_benchmark_config(suite="standard")
     spec = load_model_spec("qwen3_1_7b")
 
-    # 1. Single 16 GB GPU (like RTX 5080) with limited 4 GiB disk
+    # 1. Single 16 GB GPU (like RTX 5080)
     scaled_16g, notes_16g = std_cfg.autoscale_for_hardware(
         free_vram_bytes=15 * 1024**3,
         free_ram_bytes=28 * 1024**3,
-        free_disk_bytes_by_mount={"/tmp": 4 * 1024**3},
         gpu_count=1,
         model_spec=spec,
         supported_dtypes={"fp32", "tf32", "bf16", "fp16", "fp8_e4m3"},
@@ -152,7 +151,6 @@ def test_autoscale_for_small_gpu_cpu_and_multi_gpu_cluster() -> None:
         for p in scaled_16g.stages.l4_llm.train_points
     ] == [(1, 256, 1)]
     assert len(scaled_16g.stages.l4_llm.infer_decode_points) >= 1
-    assert scaled_16g.stages.l1_micro.filesystem.seq_file_size_mb <= 615
     assert notes_16g
 
     # 2. CPU-only host
@@ -170,7 +168,6 @@ def test_autoscale_for_small_gpu_cpu_and_multi_gpu_cluster() -> None:
     scaled_8x288g, _ = std_cfg.autoscale_for_hardware(
         free_vram_bytes=270 * 1024**3,
         free_ram_bytes=1024 * 1024**3,
-        free_disk_bytes_by_mount={"/mnt/nvme0": 2000 * 1024**3},
         gpu_count=8,
         model_spec=spec,
     )
@@ -181,21 +178,20 @@ def test_autoscale_for_small_gpu_cpu_and_multi_gpu_cluster() -> None:
     )
 
 
-def test_scratch_manager_zero_residual_cleanup(tmp_path: Path) -> None:
-    with ScratchManager("unit_test_run", install_signal_handlers=False) as scratch:
-        fpath = scratch.allocate_file_path(tmp_path, "cold_io.bin", expected_bytes=1024 * 1024)
-        fpath.write_bytes(b"x" * (1024 * 1024))
-        sub = scratch.allocate_subdir(tmp_path, "meta_storm")
-        for i in range(10):
-            (sub / f"f_{i}.dat").write_bytes(b"abcd")
-        assert fpath.exists()
-        clean_mid, rem_mid = scratch.verify_clean()
-        assert not clean_mid
-        assert rem_mid > 1024 * 1024
-
-    is_clean, residual = scratch.verify_clean()
-    assert is_clean
-    assert residual == 0
+def test_scratch_manager_isolates_mounts_on_interruption(tmp_path: Path) -> None:
+    with ScratchManager("same") as scratch, scratch.mount(tmp_path) as outer:
+        (outer / "keep").write_bytes(b"data")
+        with (
+            pytest.raises(KeyboardInterrupt),
+            ScratchManager("same") as other,
+            other.mount(tmp_path) as inner,
+        ):
+            (inner / "partial").touch()
+            raise KeyboardInterrupt
+        assert other.verify_clean() == (True, 0)
+        assert scratch.verify_clean() == (False, 4)
+    assert scratch.verify_clean() == (True, 0)
+    assert not list(tmp_path.iterdir())
 
 
 def test_timer_and_cold_cache_sizing() -> None:

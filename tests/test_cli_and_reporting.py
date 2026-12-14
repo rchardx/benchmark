@@ -260,9 +260,8 @@ def _make_dp8_stage_runners(tmp_mount: Path, *, with_warning: bool = True) -> St
 
     def _fs(fs_cfg, mounts, scratch):  # type: ignore[no-untyped-def]
         _ = fs_cfg
-        # Create an actual temporary scratch file to confirm orchestrator cleans it to 0 bytes!
-        f = scratch.allocate_file_path(mounts[0].mountpoint, "io_test.bin", expected_bytes=4096)
-        f.write_bytes(b"z" * 4096)
+        with scratch.mount(mounts[0].mountpoint) as root:
+            (root / "io_test.bin").write_bytes(b"z" * 4096)
         rows = [
             FilesystemMountResult(
                 mountpoint=mounts[0].mountpoint,

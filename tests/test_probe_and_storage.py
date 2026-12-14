@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import time
 from pathlib import Path
+from unittest.mock import patch
 
 import torch
 
@@ -176,30 +178,30 @@ def test_external_runner_output_parsers() -> None:
     assert lat_parsed["lat_p99_us"] == 2.44
 
 
-def test_live_cold_vs_warm_filesystem_benchmark_and_zero_residual_cleanup(tmp_path: Path) -> None:
-    mounts = discover_mounts([str(tmp_path)])
-    assert len(mounts) == 1
-
-    fs_cfg = FilesystemBenchConfig(
-        enabled=True,
-        mounts=(str(tmp_path),),
-        seq_file_size_mb=16,
-        seq_block_size_kb=4096,
-        rand_file_size_mb=16,
-        rand_block_sizes_kb=(4, 64),
-        metadata_file_count=40,
-        prefer_fio=False,
-        test_gds=False,
+def test_filesystem_budget_and_cleanup_per_mount(tmp_path: Path) -> None:
+    mib = 1024**2
+    free = {str(tmp_path / str(size)): size * mib for size in (8, 64, 512)}
+    for path in free:
+        Path(path).mkdir()
+    mounts = discover_mounts(list(free))
+    cfg = FilesystemBenchConfig(
+        seq_file_size_mb=16, rand_file_size_mb=16, metadata_file_count=40, prefer_fio=False
     )
-
-    with ScratchManager("pytest_storage_suite") as scratch:
-        results, anomalies = run_filesystem_benchmarks(fs_cfg, mounts, scratch)
-        clean_inside, residual_inside = scratch.verify_clean()
-        assert clean_inside is True
-        assert residual_inside == 0
-
-    assert len(results) == 1
-    res = results[0]
+    usage = shutil.disk_usage(tmp_path)
+    with (
+        ScratchManager() as scratch,
+        patch("shutil.disk_usage", lambda p: usage._replace(free=free[p])),
+    ):
+        results, anomalies = run_filesystem_benchmarks(cfg, mounts, scratch)
+        assert scratch.verify_clean() == (True, 0)
+    assert all(not list(d.iterdir()) for d in tmp_path.iterdir())
+    assert any(
+        a.code == "STORAGE_INSUFFICIENT_SPACE" and a.target == f"fs:{mounts[0].mountpoint}"
+        for a in anomalies
+    )
+    small, res = results
+    assert 0 < small.scratch_bytes_tested <= free[small.mountpoint] * cfg.max_free_disk_fraction
+    assert res.scratch_bytes_tested == 32 * mib
     assert res.engine in ("native_odirect", "native_buffered", "native_ramfs")
     assert res.seq_read_4m_warm_gbps > 0.0
     assert res.seq_write_4m_buffered_fsync_gbps > 0.0
@@ -216,8 +218,6 @@ def test_live_cold_vs_warm_filesystem_benchmark_and_zero_residual_cleanup(tmp_pa
             res.rand_read_4k_cold_p99_us is not None
             and res.rand_read_4k_cold_p99_us >= res.rand_read_4k_cold_p50_us
         )
-    assert isinstance(anomalies, list)
-    assert list(tmp_path.iterdir()) == []
 
 
 def test_storage_anomaly_rules() -> None:

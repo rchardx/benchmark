@@ -185,6 +185,18 @@ distributed workers and collective tools. In Python, use
 `load_benchmark_config()` to resolve configuration sources.
 `BenchmarkConfig` validates only the values passed to it.
 
+### Filesystem scratch space
+
+Each writable mount uses its own free space at the start of its L1 test.
+The sequential and random file sizes are upper bounds. Together they use
+at most 85% of the configured `max_free_disk_fraction` allowance, leaving
+room for filesystem overhead. Metadata files use the same budget in a
+separate phase. If the minimum workload cannot fit, the run records
+`STORAGE_INSUFFICIENT_SPACE` and continues with the next mount.
+
+`scratch_bytes_tested` reports the combined sizes of the two data files.
+Each mount gets a private scratch directory that is removed after its test.
+
 ## Output Artifact Bundle
 
 | Artifact | Purpose |
