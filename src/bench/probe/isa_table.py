@@ -461,7 +461,10 @@ def get_supported_dtypes_for_gpu(arch_code: str, vendor: str) -> set[str]:
     if vendor == "nvidia":
         base.add("tf32")
     ops = _ARCH_DENSE_FLOPS_PER_CLK_PER_UNIT.get(key, {})
-    return base | set(ops.keys())
+    # Blackwell also supports MX formats without a separate peak in the table.
+    if "nvfp4" in ops:
+        base.update({"mxfp8", "mxfp4"})
+    return base | set(ops)
 
 
 def get_supported_dtypes_for_hardware(

@@ -511,7 +511,7 @@ class BenchmarkConfig(StrictModel):
         # 3. Memory budget autoscaling for cold-cache buffer, L2 token counts, and L4 LLM points
         active_mem_bytes = (
             int(free_vram_bytes * self.workload.vram_budget_fraction)
-            if (gpu_count > 0 and free_vram_bytes is not None and free_vram_bytes > 0)
+            if gpu_count > 0 and free_vram_bytes is not None
             else int(free_ram_bytes * self.workload.ram_budget_fraction)
         )
         # Cap cold-cache flush buffer to at most 20% of available memory budget (min 16 MiB)
