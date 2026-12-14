@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
+import errno
 import io
 import mmap
 import os
-import shutil
 import time
 from collections.abc import Sequence
 from pathlib import Path
@@ -137,21 +137,32 @@ def _run_metadata_storm(meta_dir: Path, count: int) -> dict[str, float]:
     }
 
 
-def _compute_safe_scratch_sizes(
-    fs_cfg: FilesystemBenchConfig, free_bytes: int
-) -> tuple[int, int] | None:
-    """Budget both data files together. Metadata is created and removed in a separate phase."""
-    # Reserve 15% of the configured allowance for filesystem overhead.
-    budget = int(free_bytes * fs_cfg.max_free_disk_fraction * 0.85)
+def _compute_safe_scratch_sizes(fs_cfg: FilesystemBenchConfig, mountpoint: str) -> tuple[int, int]:
+    """Reserve 15% for overhead and budget each phase in filesystem allocation units."""
+    stats = os.statvfs(mountpoint)
+    unit = stats.f_frsize or stats.f_bsize
+    budget = int(stats.f_bavail * fs_cfg.max_free_disk_fraction * 0.85)
+
+    def units(size: int) -> int:
+        return (size + unit - 1) // unit
+
     block = fs_cfg.seq_block_size_kb * 1024
-    if budget < max(block + _RAND_CHUNK, fs_cfg.metadata_file_count * len(_META_PAYLOAD)):
-        return None
+    minimum = units(block) + units(_RAND_CHUNK)
+    metadata = fs_cfg.metadata_file_count * units(len(_META_PAYLOAD))
+    if budget < max(minimum, metadata):
+        free_mib = stats.f_bavail * unit / 1024**2
+        raise OSError(
+            errno.ENOSPC,
+            f"The {fs_cfg.max_free_disk_fraction:.1%} allowance on {free_mib:.1f} MiB free "
+            "cannot fit the minimum I/O or metadata workload with overhead.",
+        )
 
     seq = fs_cfg.seq_file_size_mb * 1024**2
     rand = fs_cfg.rand_file_size_mb * 1024**2
-    if seq + rand > budget:
-        seq = max(block, min(budget - _RAND_CHUNK, budget * seq // (seq + rand)))
-        rand = min(rand, budget - seq)
+    if units(seq) + units(rand) > budget:
+        share = min(budget - units(_RAND_CHUNK), budget * seq // (seq + rand))
+        seq = min(seq, max(units(block), share) * unit)
+        rand = min(rand, (budget - units(seq)) * unit)
     return seq // block * block, rand // _RAND_CHUNK * _RAND_CHUNK
 
 
@@ -393,37 +404,11 @@ def run_filesystem_benchmarks(
     for mount in mounts:
         if not mount.writable:
             continue
-        free_bytes = shutil.disk_usage(mount.mountpoint).free
-        sizes = _compute_safe_scratch_sizes(fs_cfg, free_bytes)
-        if sizes is None:
-            anomalies.append(
-                Anomaly(
-                    code="STORAGE_INSUFFICIENT_SPACE",
-                    severity="warning",
-                    target=f"fs:{mount.mountpoint}",
-                    detail=(
-                        f"Skipped '{mount.mountpoint}' with {free_bytes / 1024**2:.1f} MiB free. "
-                        f"The {fs_cfg.max_free_disk_fraction:.1%} scratch allowance cannot fit "
-                        "the minimum I/O or metadata workload with overhead."
-                    ),
-                    remediation="Free space or reduce the sequential block size or metadata file count.",
-                )
-            )
-            continue
-
-        seq_bytes, rand_bytes = sizes
-        with scratch.mount(mount.mountpoint) as root:
-            meta_metrics = _run_metadata_storm(root / "meta_storm", fs_cfg.metadata_file_count)
-            res = run_fio_mount_suite(
-                fs_cfg,
-                mount,
-                root,
-                seq_bytes=seq_bytes,
-                rand_bytes=rand_bytes,
-                meta_metrics=meta_metrics,
-            )
-            if res is None:
-                res = _run_native_mount_suite(
+        try:
+            seq_bytes, rand_bytes = _compute_safe_scratch_sizes(fs_cfg, mount.mountpoint)
+            with scratch.mount(mount.mountpoint) as root:
+                meta_metrics = _run_metadata_storm(root / "meta_storm", fs_cfg.metadata_file_count)
+                res = run_fio_mount_suite(
                     fs_cfg,
                     mount,
                     root,
@@ -431,6 +416,28 @@ def run_filesystem_benchmarks(
                     rand_bytes=rand_bytes,
                     meta_metrics=meta_metrics,
                 )
+                if res is None:
+                    res = _run_native_mount_suite(
+                        fs_cfg,
+                        mount,
+                        root,
+                        seq_bytes=seq_bytes,
+                        rand_bytes=rand_bytes,
+                        meta_metrics=meta_metrics,
+                    )
+        except OSError as exc:
+            if exc.errno not in (errno.ENOSPC, errno.EDQUOT):
+                raise
+            anomalies.append(
+                Anomaly(
+                    code="STORAGE_INSUFFICIENT_SPACE",
+                    severity="warning",
+                    target=f"fs:{mount.mountpoint}",
+                    detail=f"Skipped '{mount.mountpoint}': {exc.strerror}",
+                    remediation="Free space, check quotas or reduce the storage workload.",
+                )
+            )
+            continue
         results.append(res)
         anomalies.extend(_evaluate_storage_anomalies(res))
 

@@ -53,6 +53,7 @@ class ScratchManager:
         self._roots: set[Path] = set()
         self._install_signal_handlers = install_signal_handlers
         self._prev_handlers: dict[int, Any] = {}
+        self._deferred: list[tuple[int, FrameType | None]] | None = None
 
     def __enter__(self) -> Self:
         atexit.register(self.cleanup)
@@ -63,6 +64,9 @@ class ScratchManager:
 
     def _interrupt(self, signum: int, frame: FrameType | None) -> None:
         # Unwind open files and subprocesses before removing their directory.
+        if self._deferred is not None:
+            self._deferred.append((signum, frame))
+            return
         prev = self._prev_handlers[signum]
         if callable(prev):
             prev(signum, frame)
@@ -87,12 +91,22 @@ class ScratchManager:
     @contextmanager
     def mount(self, mountpoint: Path | str) -> Iterator[Path]:
         """Release only this operation's scratch files before moving to the next mount."""
-        root = Path(tempfile.mkdtemp(prefix=self._prefix, dir=mountpoint))
-        self._roots.add(root)
+        # A signal can arrive inside mkdtemp, before it returns the path we own.
+        pending: list[tuple[int, FrameType | None]] = []
+        root = None
         try:
+            try:
+                self._deferred = pending
+                root = Path(tempfile.mkdtemp(prefix=self._prefix, dir=mountpoint))
+                self._roots.add(root)
+            finally:
+                self._deferred = None
+                for signum, frame in pending:
+                    self._interrupt(signum, frame)
             yield root
         finally:
-            self._remove(root)
+            if root is not None:
+                self._remove(root)
 
     def _remove(self, root: Path) -> None:
         try:

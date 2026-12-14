@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
-import shutil
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
@@ -180,25 +181,37 @@ def test_external_runner_output_parsers() -> None:
 
 def test_filesystem_budget_and_cleanup_per_mount(tmp_path: Path) -> None:
     mib = 1024**2
-    free = {str(tmp_path / str(size)): size * mib for size in (8, 64, 512)}
+    free = {str(tmp_path / str(size)): size * mib for size in (8, 40, 48, 56, 64, 512)}
     for path in free:
         Path(path).mkdir()
     mounts = discover_mounts(list(free))
     cfg = FilesystemBenchConfig(
-        seq_file_size_mb=16, rand_file_size_mb=16, metadata_file_count=40, prefer_fio=False
+        seq_file_size_mb=16, rand_file_size_mb=16, metadata_file_count=1000, prefer_fio=False
     )
-    usage = shutil.disk_usage(tmp_path)
+
+    def space(path: str) -> SimpleNamespace:
+        unit = 65536 if free[path] == 40 * mib else 4096
+        return SimpleNamespace(f_frsize=unit, f_bavail=free[path] // unit)
+
+    fsync = os.fsync
+    failures = iter((errno.ENOSPC, errno.EDQUOT))
+
+    def sync(fd: int) -> None:
+        if code := next(failures, None):
+            raise OSError(code, os.strerror(code))
+        fsync(fd)
+
     with (
         ScratchManager() as scratch,
-        patch("shutil.disk_usage", lambda p: usage._replace(free=free[p])),
+        patch("os.statvfs", space),
+        patch("os.fsync", sync),
     ):
         results, anomalies = run_filesystem_benchmarks(cfg, mounts, scratch)
         assert scratch.verify_clean() == (True, 0)
     assert all(not list(d.iterdir()) for d in tmp_path.iterdir())
-    assert any(
-        a.code == "STORAGE_INSUFFICIENT_SPACE" and a.target == f"fs:{mounts[0].mountpoint}"
-        for a in anomalies
-    )
+    assert [a.target for a in anomalies if a.code == "STORAGE_INSUFFICIENT_SPACE"] == [
+        f"fs:{mount.mountpoint}" for mount in mounts[:4]
+    ]
     small, res = results
     assert 0 < small.scratch_bytes_tested <= free[small.mountpoint] * cfg.max_free_disk_fraction
     assert res.scratch_bytes_tested == 32 * mib

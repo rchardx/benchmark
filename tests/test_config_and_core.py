@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import os
+import signal
+import tempfile
 from contextlib import nullcontext
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -189,6 +191,20 @@ def test_scratch_manager_isolates_mounts_on_interruption(tmp_path: Path) -> None
             (inner / "partial").touch()
             raise KeyboardInterrupt
         assert other.verify_clean() == (True, 0)
+
+        mkdtemp = tempfile.mkdtemp
+
+        def interrupted_create(*, prefix: str, dir: Path) -> str:
+            path = mkdtemp(prefix=prefix, dir=dir)
+            signal.raise_signal(signal.SIGINT)
+            return path
+
+        with (
+            patch("tempfile.mkdtemp", interrupted_create),
+            pytest.raises(KeyboardInterrupt),
+            scratch.mount(tmp_path),
+        ):
+            pytest.fail("Interrupted acquisition must not start the workload")
         assert scratch.verify_clean() == (False, 4)
     assert scratch.verify_clean() == (True, 0)
     assert not list(tmp_path.iterdir())
