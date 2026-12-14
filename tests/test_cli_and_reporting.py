@@ -30,6 +30,7 @@ from bench.core.models import (
     ExitCode,
     FilesystemMountResult,
     GemmSample,
+    GemmShape,
     GemmSweep,
     GpuMicroResult,
     GpuSpec,
@@ -39,6 +40,7 @@ from bench.core.models import (
     L2OpResult,
     L3RooflineResult,
     L4LLMResult,
+    MLPShape,
     MountSpec,
     NicSpec,
     OpBenchRow,
@@ -48,6 +50,7 @@ from bench.core.models import (
     StabilityResult,
     TelemetrySample,
     TimingSummary,
+    TokenShape,
     TrainRow,
     WaterfallBuckets,
     inference_key,
@@ -334,8 +337,7 @@ def _make_dp8_stage_runners(tmp_mount: Path, *, with_warning: bool = True) -> St
                 ops=[
                     OpBenchRow(
                         op_name="mlp_gate_up",
-                        category="gemm",
-                        shape_desc="[32768, 2048]x[2048, 12288]",
+                        shape=GemmShape(M=32768, K=2048, N=12288),
                         dtype="bf16",
                         flops=1.649e12,
                         bytes_accessed=1.01e9,
@@ -348,7 +350,7 @@ def _make_dp8_stage_runners(tmp_mount: Path, *, with_warning: bool = True) -> St
                     OpBenchRow(
                         op_name="swiglu_mlp",
                         category="norm_act_rope",
-                        shape_desc="[4096, 2048, 6144]",
+                        shape=MLPShape(M=4096, D=2048, Dff=6144),
                         dtype="bf16",
                         flops=6.18e11,
                         bytes_accessed=5.20e8,
@@ -361,7 +363,7 @@ def _make_dp8_stage_runners(tmp_mount: Path, *, with_warning: bool = True) -> St
                     OpBenchRow(
                         op_name="rmsnorm",
                         category="norm_act_rope",
-                        shape_desc="[4096, 2048]",
+                        shape=TokenShape(M=4096, D=2048),
                         dtype="bf16",
                         flops=4.19e7,
                         bytes_accessed=3.36e7,
@@ -375,7 +377,7 @@ def _make_dp8_stage_runners(tmp_mount: Path, *, with_warning: bool = True) -> St
                 comm_overlaps=[
                     CommOverlapRow(
                         label="GEMM(0.440ms) + 25MiB DDP AR",
-                        gemm_shape="[32768,2048]x[2048,6144]",
+                        gemm_shape=GemmShape(M=32768, K=2048, N=6144),
                         collective="AllReduce",
                         msg_size_bytes=26_214_400,
                         gemm_alone_ms=0.440,
@@ -660,7 +662,7 @@ def test_orchestrator_full_export_and_offline_html_parquet(tmp_path: Path) -> No
     assert "Training regime (mode, dtype, B, S, GA, batch selection)" in html_text
     assert "GPU memory temp" in html_text and "256MB_VRAM" in html_text
 
-    assert bundle.l2 is not None
+    assert bundle.l2 is not None and load_run_bundle(run_dir).l2 == bundle.l2
     timing = bundle.l2.ops[0].timing
     for report in (md_text, html_text):
         assert "p50 / p99 / max (µs)" in report and "Samples / timed ms" in report

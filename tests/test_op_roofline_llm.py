@@ -43,6 +43,7 @@ from bench.core.models import (
     L1MicroResult,
     L2OpResult,
     L4LLMResult,
+    OptimizerShape,
     TimingSummary,
     TrainRow,
 )
@@ -292,23 +293,16 @@ def test_l2_opbench_cpu_graceful_dtype_filtering_and_stream_overlap() -> None:
         not op.timing.meets_requirements(cfg.workload.stats) for op in l2_res.ops
     )
     optimizer = next(op for op in l2_res.ops if op.op_name == "adamw_step")
-    assert optimizer.dtype == "bf16"
-    assert optimizer.bytes_accessed == 14 * int(optimizer.shape_desc.split("=")[1])
+    assert optimizer.dtype == "bf16" and isinstance(optimizer.shape, OptimizerShape)
+    assert optimizer.bytes_accessed == 14 * optimizer.shape.N_params
     categories = {r.category for r in l2_res.ops}
     assert categories == {"gemm", "attention", "norm_act_rope", "loss", "optimizer"}
     assert all(r.dtype in {"bf16", "fp32"} for r in l2_res.ops)
     assert all(r.timing.p50_ms > 0.0 for r in l2_res.ops)
 
-    # Unit-test measure_stream_overlap helper on CPU
     a = torch.randn((256, 256))
     b = torch.randn((256, 256))
-    ov = measure_stream_overlap(
-        lambda: a @ b,
-        lambda: a + b,
-        device="cpu",
-        warmup_iters=1,
-        measure_iters=4,
-    )
+    ov = measure_stream_overlap(lambda: a @ b, lambda: a + b, warmup_iters=1, measure_iters=4)
     assert ov.serial_sum_ms == pytest.approx(ov.gemm_alone_ms + ov.comm_alone_ms)
     assert 0.0 <= ov.overlap_efficiency_pct <= 100.0
     assert ov.sm_contention_slowdown_pct >= 0.0
@@ -383,7 +377,6 @@ def test_overlap_calibration_matches_operation_payload_and_ranks() -> None:
             parallel_mode=mode,
             world_size=8,
             grad_accum_steps=1,
-            num_layers=spec.arch.num_hidden_layers,
             l1=l1,
             l2=L2OpResult(comm_overlaps=list(rows)),
         )

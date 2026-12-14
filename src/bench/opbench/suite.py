@@ -8,7 +8,7 @@ import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
-from typing import Any, Literal
+from typing import Any
 
 import torch
 import torch.distributed as dist
@@ -24,12 +24,20 @@ from bench.core.models import (
     DDP_BUCKET_BYTES,
     FSDP_LAYER_BYTES,
     Anomaly,
+    AttentionShape,
     CommOverlapRow,
+    GemmShape,
     L0ProbeResult,
     L1MicroResult,
     L2OpResult,
+    LossShape,
+    MLPShape,
     OpBenchRow,
+    OpCategory,
+    OpShape,
+    OptimizerShape,
     TimingSummary,
+    TokenShape,
     measured_ceilings,
 )
 from bench.core.timer import CacheFlusher, RotatingBufferPool, benchmark_callable
@@ -121,8 +129,8 @@ def _is_dtype_supported(dtype: str, device: torch.device) -> bool:
 def _make_op_row(
     *,
     op_name: str,
-    category: Literal["gemm", "attention", "norm_act_rope", "loss", "optimizer"],
-    shape_desc: str,
+    category: OpCategory,
+    shape: OpShape,
     dtype: str,
     epilogue_dtype: str | None,
     cold_cache: bool,
@@ -160,7 +168,7 @@ def _make_op_row(
     return OpBenchRow(
         op_name=op_name,
         category=category,
-        shape_desc=shape_desc,
+        shape=shape,
         dtype=dtype,
         epilogue_dtype=epilogue_dtype,
         cold_cache=cold_cache,
@@ -191,17 +199,8 @@ def _benchmark_gemms(
     anomalies: list[Anomaly] = []
     nvfp4_anomaly_emitted = False
 
-    a = model_spec.arch
-    q_dim = a.num_attention_heads * a.head_dim
-    kv_dim = a.num_key_value_heads * a.head_dim
-    gemm_specs: list[tuple[str, int, int]] = [
-        ("qkv_proj", a.hidden_size, q_dim + 2 * kv_dim),
-        ("attn_out", q_dim, a.hidden_size),
-        ("mlp_gate_up", a.hidden_size, 2 * a.intermediate_size),
-        ("mlp_down", a.intermediate_size, a.hidden_size),
-        ("lm_head", a.hidden_size, a.vocab_size),
-    ]
-
+    training = model_spec.training_gemms
+    gemm_specs = dict(training)
     stats_cfg = cfg.workload.stats
     min_pool_bytes = (
         stats_cfg.min_cold_cache_buffer_mb * 1024**2 if stats_cfg.flush_llc_cache else 0
@@ -212,7 +211,7 @@ def _benchmark_gemms(
     if stage.enabled and stage.run_inference and device.type == "cuda":
         inference_sizes.update(p.batch_size for p in stage.infer_decode_points)
         inference_sizes.update(p.batch_size * p.seq_len for p in stage.infer_prefill_points)
-        gemm_specs.extend((name, k, n) for name, k, n, _ in model_spec.inference_projections)
+        gemm_specs.update({name: (k, n) for name, k, n, _ in model_spec.inference_projections})
 
     for dtype in supported_dtypes:
         mamf_tf, emp_bw = measured_ceilings(l1, gpu=device.type == "cuda", dtype=dtype)
@@ -221,7 +220,8 @@ def _benchmark_gemms(
         epilogue_dt = "fp64" if dtype == "fp64" else model_spec.base_dtype(dtype)
         b_out = DTYPE_EFFECTIVE_BYTES[epilogue_dt]
 
-        for op_name, k_dim, n_dim in gemm_specs:
+        inference_rows = sorted({model_spec.inference_gemm_rows(dtype, m) for m in inference_sizes})
+        for op_name, (k_dim, n_dim) in gemm_specs.items():
             if dtype == "nvfp4" and (k_dim % 32 != 0 or n_dim % 16 != 0):
                 continue
 
@@ -257,12 +257,8 @@ def _benchmark_gemms(
             # Cap token counts safely to memory budget (especially for 151,936-wide lm_head)
             max_op_bytes = int(free_bytes * 0.28)
             tested_ms: set[int] = set()
-            inference = op_name.startswith("infer_")
-            sizes = (
-                sorted({model_spec.inference_gemm_rows(dtype, m) for m in inference_sizes})
-                if inference
-                else cfg.stages.l2_opbench.token_counts
-            )
+            inference = op_name not in training
+            sizes = inference_rows if inference else cfg.stages.l2_opbench.token_counts
             for raw_m in sizes:
                 est_io_bytes = int(raw_m * (k_dim * 2 + n_dim * b_out) + k_dim * n_dim * 2)
                 if est_io_bytes > max_op_bytes:
@@ -307,7 +303,7 @@ def _benchmark_gemms(
                     _make_op_row(
                         op_name=op_name,
                         category="gemm",
-                        shape_desc=f"M={m_dim},K={k_dim},N={n_dim}",
+                        shape=GemmShape(M=m_dim, K=k_dim, N=n_dim),
                         dtype=dtype,
                         epilogue_dtype=epilogue_dt,
                         cold_cache=stats_cfg.flush_llc_cache,
@@ -477,6 +473,7 @@ def _benchmark_sdpa(
         if qkv_bytes > int(free_bytes * 0.35):
             continue
 
+        shape = AttentionShape(B=batch, S=seq_len, Hq=n_q, Hkv=n_kv, D=d_h)
         q = torch.randn((batch, n_q, seq_len, d_h), device=device, dtype=torch_dt)
         k = torch.randn((batch, n_kv, seq_len, d_h), device=device, dtype=torch_dt)
         v = torch.randn((batch, n_kv, seq_len, d_h), device=device, dtype=torch_dt)
@@ -504,7 +501,7 @@ def _benchmark_sdpa(
                 _make_op_row(
                     op_name="sdpa_causal_fwd",
                     category="attention",
-                    shape_desc=f"B={batch},S={seq_len},Hq={n_q},Hkv={n_kv},D={d_h}",
+                    shape=shape,
                     dtype=attn_dt_name,
                     epilogue_dtype=attn_dt_name,
                     cold_cache=stats_cfg.flush_llc_cache,
@@ -547,7 +544,7 @@ def _benchmark_sdpa(
                 _make_op_row(
                     op_name="sdpa_causal_fwdbwd",
                     category="attention",
-                    shape_desc=f"B={batch},S={seq_len},Hq={n_q},Hkv={n_kv},D={d_h}",
+                    shape=shape,
                     dtype=attn_dt_name,
                     epilogue_dtype=attn_dt_name,
                     cold_cache=stats_cfg.flush_llc_cache,
@@ -654,7 +651,7 @@ def _benchmark_non_matmul_ops(
         _make_op_row(
             op_name="rmsnorm",
             category="norm_act_rope",
-            shape_desc=f"M={m_tok},D={a.hidden_size}",
+            shape=TokenShape(M=m_tok, D=a.hidden_size),
             dtype=op_dt_name,
             epilogue_dtype=op_dt_name,
             cold_cache=stats_cfg.flush_llc_cache,
@@ -737,7 +734,13 @@ def _benchmark_non_matmul_ops(
         _make_op_row(
             op_name="qk_norm_rope",
             category="norm_act_rope",
-            shape_desc=f"B={batch_rope},S={seq_rope},Hq={a.num_attention_heads},Hkv={a.num_key_value_heads},D={a.head_dim}",
+            shape=AttentionShape(
+                B=batch_rope,
+                S=seq_rope,
+                Hq=a.num_attention_heads,
+                Hkv=a.num_key_value_heads,
+                D=a.head_dim,
+            ),
             dtype=op_dt_name,
             epilogue_dtype=op_dt_name,
             cold_cache=stats_cfg.flush_llc_cache,
@@ -790,7 +793,7 @@ def _benchmark_non_matmul_ops(
         _make_op_row(
             op_name="swiglu_mlp",
             category="norm_act_rope",
-            shape_desc=f"M={m_mlp},D={a.hidden_size},Dff={a.intermediate_size}",
+            shape=MLPShape(M=m_mlp, D=a.hidden_size, Dff=a.intermediate_size),
             dtype=op_dt_name,
             epilogue_dtype=op_dt_name,
             cold_cache=stats_cfg.flush_llc_cache,
@@ -895,7 +898,7 @@ def _benchmark_non_matmul_ops(
         _make_op_row(
             op_name="fused_linear_cross_entropy",
             category="loss",
-            shape_desc=f"M={max_ce_tok},D={a.hidden_size},V={a.vocab_size}",
+            shape=LossShape(M=max_ce_tok, D=a.hidden_size, V=a.vocab_size),
             dtype=op_dt_name,
             epilogue_dtype="fp32",
             cold_cache=stats_cfg.flush_llc_cache,
@@ -933,7 +936,7 @@ def _benchmark_non_matmul_ops(
         _make_op_row(
             op_name="adamw_step",
             category="optimizer",
-            shape_desc=f"N_params={max_opt_params}",
+            shape=OptimizerShape(N_params=max_opt_params),
             dtype=op_dt_name,
             epilogue_dtype=op_dt_name,
             cold_cache=stats_cfg.flush_llc_cache,
@@ -958,7 +961,7 @@ def measure_stream_overlap(
     device: str | torch.device = "cpu",
     ranks: int | None = None,
     label: str = "gemm_x_collective",
-    gemm_shape: str = "M=8192,K=2048,N=6144",
+    gemm_shape: GemmShape | None = None,
     collective: str = "all_reduce",
     msg_size_bytes: int = DDP_BUCKET_BYTES,
     warmup_iters: int = 5,
@@ -1100,7 +1103,7 @@ def _measure_overlaps(
                     device=device,
                     ranks=world_size,
                     label=f"{name}_{buf.nbytes}B",
-                    gemm_shape=f"M={m},K={a.hidden_size},N={a.intermediate_size}",
+                    gemm_shape=GemmShape(M=m, K=a.hidden_size, N=a.intermediate_size),
                     collective=name,
                     msg_size_bytes=buf.nbytes,
                     warmup_iters=min(5, cfg.workload.stats.warmup_iters),

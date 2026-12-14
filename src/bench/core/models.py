@@ -4,10 +4,10 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from enum import IntEnum
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 import numpy as np
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import AliasChoices, BaseModel, BeforeValidator, ConfigDict, Field, PositiveInt
 
 if TYPE_CHECKING:
     from bench.config.schemas import ModelSpec, StatisticalRigorConfig
@@ -468,10 +468,54 @@ def measured_ceilings(
 # ============================================================================
 
 
+class GemmShape(ResultModel, frozen=True):
+    M: PositiveInt
+    K: PositiveInt
+    N: PositiveInt
+
+
+class AttentionShape(ResultModel, frozen=True):
+    B: PositiveInt
+    S: PositiveInt
+    Hq: PositiveInt
+    Hkv: PositiveInt
+    D: PositiveInt
+
+
+class TokenShape(ResultModel, frozen=True):
+    M: PositiveInt
+    D: PositiveInt
+
+
+class MLPShape(TokenShape):
+    Dff: PositiveInt
+
+
+class LossShape(TokenShape):
+    V: PositiveInt
+
+
+class OptimizerShape(ResultModel, frozen=True):
+    N_params: PositiveInt
+
+
+OpCategory = Literal["gemm", "attention", "norm_act_rope", "loss", "optimizer"]
+OpShape = GemmShape | AttentionShape | TokenShape | MLPShape | LossShape | OptimizerShape
+
+
+def _read_legacy_shape(value: Any) -> Any:
+    """Decode dimension labels emitted by older results.json bundles at the input boundary."""
+    if isinstance(value, str):
+        return dict(part.strip().split("=", 1) for part in value.split(","))
+    return value
+
+
 class OpBenchRow(ResultModel):
     op_name: str
-    category: Literal["gemm", "attention", "norm_act_rope", "loss", "optimizer"] = "gemm"
-    shape_desc: str
+    category: OpCategory = "gemm"
+    shape: Annotated[OpShape, BeforeValidator(_read_legacy_shape)] = Field(
+        validation_alias=AliasChoices("shape", "shape_desc")
+    )
     dtype: str
     epilogue_dtype: str | None = None
     cold_cache: bool = True
@@ -485,11 +529,15 @@ class OpBenchRow(ResultModel):
     kernel_efficiency_pct: float | None = None
     backend_kernel: str | None = None
 
+    @property
+    def shape_desc(self) -> str:
+        return ",".join(f"{key}={value}" for key, value in self.shape.model_dump().items())
+
 
 class CommOverlapRow(ResultModel):
     ranks: int | None = None
     label: str
-    gemm_shape: str
+    gemm_shape: Annotated[GemmShape | None, BeforeValidator(_read_legacy_shape)] = None
     collective: str
     msg_size_bytes: int
     gemm_alone_ms: float

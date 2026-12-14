@@ -210,3 +210,10 @@ Each mount gets a private scratch directory that is removed after its test.
 | `metrics.parquet` | Columnar operator, collective, and LLM timing records (`pyarrow`) |
 | `telemetry.parquet` | Background clock, power, utilization, and temperature time-series (`pyarrow`) |
 | `events.jsonl` | Structured stage execution timeline and cleanup audit log |
+
+In `results.json`, `l2.ops[].shape` holds named positive dimensions. For example,
+`{"M": 4096, "K": 2048, "N": 12288}` describes a GEMM. Reports derive their
+labels from these values. L3 scales training GEMMs across token counts only
+when the operation, precision, K and N match. Inference also requires an
+exact match on the physical M. Overlap rows use the same dimensions in
+`gemm_shape` when the caller supplies them.

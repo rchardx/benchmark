@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import re
+from dataclasses import dataclass
 from typing import Literal
 
 from bench.config.schemas import (
@@ -11,34 +11,31 @@ from bench.config.schemas import (
     InferDecodePointSpec,
     InferPrefillPointSpec,
     ModelSpec,
+    TrainPointSpec,
 )
 from bench.core.models import (
     DDP_BUCKET_BYTES,
     FSDP_LAYER_BYTES,
     Anomaly,
+    AttentionShape,
+    GemmShape,
     L0ProbeResult,
     L1MicroResult,
     L2OpResult,
     L3RooflineResult,
     L4LLMResult,
+    LossShape,
     OpBenchRow,
+    OptimizerShape,
     PredictedWorkloadPoint,
     RidgePoint,
+    TokenShape,
+    TrainRow,
     WaterfallBuckets,
     estimate_dp_communication,
     inference_key,
     measured_ceilings,
 )
-
-_M_RE = re.compile(r"M=(\d+)")
-_B_RE = re.compile(r"B=(\d+)")
-_S_RE = re.compile(r"S=(\d+)")
-_NP_RE = re.compile(r"N_params=(\d+)")
-
-
-def _parse_int(pattern: re.Pattern[str], text: str, default: int = 1) -> int:
-    m = pattern.search(text)
-    return int(m.group(1)) if m else default
 
 
 def _build_ridge_points(
@@ -79,28 +76,62 @@ def _build_ridge_points(
     return by_dtype, eager_us * 1e-3, graph_us * 1e-3
 
 
-def _closest_op_row(
-    ops: list[OpBenchRow],
-    *,
-    op_name: str,
-    dtype: str | None = None,
-    target_m: int | None = None,
-    target_s: int | None = None,
-) -> OpBenchRow | None:
-    candidates = [r for r in ops if r.op_name == op_name and (dtype is None or r.dtype == dtype)]
-    if not candidates:
-        return None
-    if target_m is not None:
-        return min(
-            candidates,
-            key=lambda r: abs(_parse_int(_M_RE, r.shape_desc, target_m) - target_m),
-        )
-    if target_s is not None:
-        return min(
-            candidates,
-            key=lambda r: abs(_parse_int(_S_RE, r.shape_desc, target_s) - target_s),
-        )
-    return candidates[0]
+def _training_samples(
+    ops: list[OpBenchRow], spec: ModelSpec, rp: RidgePoint, batch: int, seq_len: int
+) -> tuple[dict[str, float], float]:
+    """Scale the nearest compatible L2 timings and estimate saturated GEMM efficiency."""
+    a = spec.arch
+    gemms = spec.training_gemms
+    base_dtype = spec.base_dtype(rp.dtype)
+    tokens = batch * seq_len
+    closest: dict[str, tuple[int, float]] = {}
+    efficiencies = []
+    for row in ops:
+        name, shape = row.op_name, row.shape
+        ms = row.timing.p50_ms
+        if isinstance(shape, GemmShape):
+            if row.dtype != rp.dtype or gemms.get(name) != (shape.K, shape.N):
+                continue
+            if row.kernel_efficiency_pct is not None and row.kernel_efficiency_pct > 0:
+                efficiencies.append(row.kernel_efficiency_pct / 100)
+            # Loading the weights costs the same at every token count.
+            load_ms = (
+                shape.K * shape.N * DTYPE_EFFECTIVE_BYTES[rp.dtype] / (rp.empirical_bw_gbps * 1e6)
+            )
+            ms = load_ms + max(0.0, ms - load_ms) * (tokens / shape.M)
+            distance = abs(tokens - shape.M)
+        elif row.dtype != base_dtype:
+            continue
+        elif isinstance(shape, AttentionShape) and name in {"sdpa_causal_fwdbwd", "qk_norm_rope"}:
+            if (shape.Hq, shape.Hkv, shape.D) != (
+                a.num_attention_heads,
+                a.num_key_value_heads,
+                a.head_dim,
+            ):
+                continue
+            if name == "sdpa_causal_fwdbwd":
+                ms *= (batch / shape.B) * (seq_len / shape.S) ** 2
+            else:
+                ms *= tokens / (shape.B * shape.S)
+            distance = abs(seq_len - shape.S)
+        elif isinstance(shape, TokenShape) and shape.D == a.hidden_size:
+            if name == "fused_linear_cross_entropy":
+                if not isinstance(shape, LossShape) or shape.V != a.vocab_size:
+                    continue
+            elif name != "rmsnorm":
+                continue
+            ms *= tokens / shape.M
+            distance = abs(tokens - shape.M)
+        elif isinstance(shape, OptimizerShape) and name == "adamw_step":
+            ms *= spec.total_params / shape.N_params
+            distance = abs(spec.total_params - shape.N_params)
+        else:
+            continue
+        if name not in closest or distance < closest[name][0]:
+            closest[name] = distance, ms
+
+    eta = max(efficiencies, default=0.88)
+    return {name: ms for name, (_, ms) in closest.items()}, min(0.98, max(0.35, eta))
 
 
 def _spec_floor_ms(rp: RidgePoint, flops: float, traffic: float) -> float | None:
@@ -109,68 +140,71 @@ def _spec_floor_ms(rp: RidgePoint, flops: float, traffic: float) -> float | None
     return max(flops / (rp.spec_peak_tflops * 1e9), traffic / (rp.spec_bw_gbps * 1e6))
 
 
-def _estimate_train_l2_components_ms(
-    *,
+@dataclass(frozen=True)
+class _TrainingEstimate:
+    """Per-device costs shared by fixed predictions and measured training regimes."""
+
+    ideal_ms: float | None
+    floor_ms: float
+    saturated_ms: float
+    operators_ms: float
+    compute_ms: float
+    launch_floor_ms: float
+
+    @property
+    def launch_ms(self) -> float:
+        return max(0.0, self.launch_floor_ms - self.operators_ms) + self.launch_floor_ms * 0.15
+
+    def predicted_ms(self, exposed_comm_ms: float) -> float:
+        return self.operators_ms + self.launch_ms + exposed_comm_ms
+
+
+def _estimate_training(
     model_spec: ModelSpec,
-    dtype: str,
-    micro_batch_size: int,
-    seq_len: int,
-    grad_accum_steps: int,
+    point: TrainPointSpec | TrainRow,
     rp: RidgePoint,
     l2: L2OpResult | None,
-) -> tuple[float | None, float, float, float]:
-    """Return L0 and L1 roofline floors, efficiency estimate and modeled operator sum."""
+    eager_launch_ms: float,
+) -> _TrainingEstimate:
     a = model_spec.arch
     num_layers = a.num_hidden_layers
+    dtype = rp.dtype
+    micro_batch_size, seq_len = point.micro_batch_size, point.seq_len
+    grad_accum_steps = point.grad_accum_steps
+    launch_floor_ms = grad_accum_steps * (12 * num_layers + 16) * eager_launch_ms
     m_micro = micro_batch_size * seq_len
     total_tokens = m_micro * grad_accum_steps
     w_step = total_tokens * model_spec.train_flops_per_token(seq_len)
     q_step_min = model_spec.train_step_bytes(dtype, grad_accum_steps)
     l0_ideal_ms = _spec_floor_ms(rp, w_step, q_step_min)
-    base_dtype = model_spec.base_dtype(dtype)
     comp_floor_ms = (w_step / (rp.empirical_mamf_tflops * 1e12)) * 1e3
     mem_floor_ms = (q_step_min / (rp.empirical_bw_gbps * 1e9)) * 1e3
     l1_floor_ms = max(comp_floor_ms, mem_floor_ms)
 
-    ops = l2.ops if l2 is not None else []
-    gemm_effs = [
-        float(r.kernel_efficiency_pct) / 100.0
-        for r in ops
-        if r.category == "gemm"
-        and not r.op_name.startswith("infer_")
-        and r.dtype == dtype
-        and r.kernel_efficiency_pct is not None
-        and r.kernel_efficiency_pct > 0.0
-    ]
-    eta_sat = min(0.98, max(gemm_effs)) if gemm_effs else 0.88
-    eta_sat = max(0.35, eta_sat)
+    timings, eta_sat = _training_samples(
+        l2.ops if l2 else [], model_spec, rp, micro_batch_size, seq_len
+    )
     l2_sat_ms = l1_floor_ms / eta_sat
 
-    if not ops:
-        # Analytical wave + non-matmul factor when L2 stage was skipped
+    if not timings:
+        # Analytical wave and non-matmul factor when no L2 samples match.
         wave_factor = 1.04 if m_micro >= 16384 else (1.10 if m_micro >= 4096 else 1.22)
-        return l0_ideal_ms, l1_floor_ms, l2_sat_ms, max(l2_sat_ms * wave_factor, l1_floor_ms)
+        return _TrainingEstimate(
+            l0_ideal_ms,
+            l1_floor_ms,
+            l2_sat_ms,
+            l2_sat_ms * wave_factor,
+            comp_floor_ms,
+            launch_floor_ms,
+        )
 
     # 1. Layer linear GEMMs (fwd + dX + dW = 3x forward GEMM work)
     layer_gemm_fwd_ms = 0.0
-    q_dim = a.num_attention_heads * a.head_dim
-    kv_dim = a.num_key_value_heads * a.head_dim
-    layer_shapes = [
-        ("qkv_proj", a.hidden_size, q_dim + 2 * kv_dim),
-        ("attn_out", q_dim, a.hidden_size),
-        ("mlp_gate_up", a.hidden_size, 2 * a.intermediate_size),
-        ("mlp_down", a.intermediate_size, a.hidden_size),
-    ]
-    for gname, k_dim, n_dim in layer_shapes:
-        row = _closest_op_row(ops, op_name=gname, dtype=dtype, target_m=m_micro)
-        if row is not None:
-            m_ref = max(1, _parse_int(_M_RE, row.shape_desc, m_micro))
-            # Blend fixed weight-load floor and linear M compute scaling
-            w_load_ms = (k_dim * n_dim * DTYPE_EFFECTIVE_BYTES[dtype]) / (
-                rp.empirical_bw_gbps * 1e6
-            )
-            dyn_ms = max(0.0, row.timing.p50_ms - w_load_ms) * (m_micro / m_ref)
-            layer_gemm_fwd_ms += w_load_ms + dyn_ms
+    for gname, (k_dim, n_dim) in model_spec.training_gemms.items():
+        if gname == "lm_head":
+            continue  # Counted once in fused cross-entropy below.
+        if gname in timings:
+            layer_gemm_fwd_ms += timings[gname]
         else:
             g_flops = 2.0 * m_micro * k_dim * n_dim
             layer_gemm_fwd_ms += (g_flops / (rp.empirical_mamf_tflops * eta_sat * 1e12)) * 1e3
@@ -178,16 +212,8 @@ def _estimate_train_l2_components_ms(
     all_layers_gemm_micro_ms = num_layers * 3.0 * layer_gemm_fwd_ms
 
     # 2. Causal GQA SDPA fwd+bwd across L layers
-    attn_row = _closest_op_row(
-        ops, op_name="sdpa_causal_fwdbwd", dtype=base_dtype, target_s=seq_len
-    )
-    if attn_row is not None:
-        b_ref = max(1, _parse_int(_B_RE, attn_row.shape_desc, 1))
-        s_ref = max(1, _parse_int(_S_RE, attn_row.shape_desc, seq_len))
-        attn_single_ms = (
-            attn_row.timing.p50_ms * (micro_batch_size / b_ref) * ((seq_len / s_ref) ** 2)
-        )
-        all_layers_attn_micro_ms = num_layers * attn_single_ms
+    if "sdpa_causal_fwdbwd" in timings:
+        all_layers_attn_micro_ms = num_layers * timings["sdpa_causal_fwdbwd"]
     else:
         attn_flops = (
             6.0 * num_layers * micro_batch_size * a.num_attention_heads * a.head_dim * (seq_len**2)
@@ -195,20 +221,14 @@ def _estimate_train_l2_components_ms(
         all_layers_attn_micro_ms = (attn_flops / (rp.empirical_mamf_tflops * 0.80 * 1e12)) * 1e3
 
     # 3. Non-matmul norms, QK-Norm+RoPE, and SwiGLU activation bandwidth
-    rms_row = _closest_op_row(ops, op_name="rmsnorm", dtype=base_dtype, target_m=m_micro)
-    if rms_row is not None:
-        m_rms_ref = max(1, _parse_int(_M_RE, rms_row.shape_desc, m_micro))
-        rms_micro_ms = (2 * num_layers + 1) * 2.5 * rms_row.timing.p50_ms * (m_micro / m_rms_ref)
+    if "rmsnorm" in timings:
+        rms_micro_ms = (2 * num_layers + 1) * 2.5 * timings["rmsnorm"]
     else:
         rms_bytes = (2 * num_layers + 1) * 5.0 * 2.0 * m_micro * a.hidden_size
         rms_micro_ms = (rms_bytes / (rp.empirical_bw_gbps * 0.80 * 1e9)) * 1e3
 
-    qk_row = _closest_op_row(ops, op_name="qk_norm_rope", dtype=base_dtype)
-    if qk_row is not None:
-        b_qk = max(1, _parse_int(_B_RE, qk_row.shape_desc, 1))
-        s_qk = max(1, _parse_int(_S_RE, qk_row.shape_desc, seq_len))
-        m_qk_ref = max(1, b_qk * s_qk)
-        qk_micro_ms = num_layers * 2.2 * qk_row.timing.p50_ms * (m_micro / m_qk_ref)
+    if "qk_norm_rope" in timings:
+        qk_micro_ms = num_layers * 2.2 * timings["qk_norm_rope"]
     else:
         qk_bytes = (
             num_layers
@@ -224,22 +244,14 @@ def _estimate_train_l2_components_ms(
     swiglu_act_micro_ms = (swiglu_act_bytes / (rp.empirical_bw_gbps * 0.82 * 1e9)) * 1e3
 
     # 4. LM Head + Fused Cross-Entropy fwd+bwd
-    ce_row = _closest_op_row(
-        ops, op_name="fused_linear_cross_entropy", dtype=base_dtype, target_m=m_micro
-    )
-    if ce_row is not None:
-        m_ce_ref = max(1, _parse_int(_M_RE, ce_row.shape_desc, m_micro))
-        ce_micro_ms = ce_row.timing.p50_ms * (m_micro / m_ce_ref)
-    else:
+    ce_micro_ms = timings.get("fused_linear_cross_entropy")
+    if ce_micro_ms is None:
         ce_flops = 6.0 * m_micro * a.hidden_size * a.vocab_size
         ce_micro_ms = (ce_flops / (rp.empirical_mamf_tflops * 0.78 * 1e12)) * 1e3
 
     # 5. AdamW Optimizer step (executed once per grad_accum_steps)
-    opt_row = _closest_op_row(ops, op_name="adamw_step", dtype=base_dtype)
-    if opt_row is not None:
-        n_ref = max(1, _parse_int(_NP_RE, opt_row.shape_desc, model_spec.per_layer_linear_params))
-        opt_step_ms = opt_row.timing.p50_ms * (model_spec.total_params / n_ref)
-    else:
+    opt_step_ms = timings.get("adamw_step")
+    if opt_step_ms is None:
         opt_step_ms = (model_spec.adamw_bytes_per_param(dtype) * model_spec.total_params) / (
             rp.empirical_bw_gbps * 0.82 * 1e6
         )
@@ -255,7 +267,9 @@ def _estimate_train_l2_components_ms(
     raw_l2_sum_ms = grad_accum_steps * micro_sum_ms + opt_step_ms
     l2_op_sum_ms = max(l1_floor_ms, raw_l2_sum_ms)
     l2_sat_clamped = min(max(l1_floor_ms, l2_sat_ms), l2_op_sum_ms)
-    return l0_ideal_ms, l1_floor_ms, l2_sat_clamped, l2_op_sum_ms
+    return _TrainingEstimate(
+        l0_ideal_ms, l1_floor_ms, l2_sat_clamped, l2_op_sum_ms, comp_floor_ms, launch_floor_ms
+    )
 
 
 def _estimate_exposed_comm_ms(
@@ -265,7 +279,6 @@ def _estimate_exposed_comm_ms(
     parallel_mode: Literal["single_gpu", "ddp", "fsdp2"],
     world_size: int,
     grad_accum_steps: int,
-    num_layers: int,
     l1: L1MicroResult | None,
     l2: L2OpResult | None,
 ) -> float | None:
@@ -299,7 +312,9 @@ def _estimate_exposed_comm_ms(
         else:
             size = FSDP_LAYER_BYTES
             # The first of two gathers per layer is exposed on each micro-step.
-            first = duration / (2 * num_layers) if name == "allgather" else 0.0
+            first = (
+                duration / (2 * model_spec.arch.num_hidden_layers) if name == "allgather" else 0.0
+            )
         row = overlaps.get((name, size))
         overlap = row.overlap_efficiency_pct / 100 if row else 0.85
         contention = row.sm_contention_slowdown_pct / 100 if row else 0.035
@@ -316,7 +331,7 @@ def _predict_inference(
     logits_to_keep: int,
     graph: bool,
     launch_ms: float,
-    ops: list[OpBenchRow],
+    projections: dict[tuple[str, GemmShape], float],
 ) -> PredictedWorkloadPoint:
     """Model sequential projections, attention and output head at their own precision."""
     a = spec.arch
@@ -364,13 +379,10 @@ def _predict_inference(
     # Match each unfused projection at its physical M, including FP8 padding.
     # Never extrapolate a saturated GEMM to a one-token matrix-vector product.
     m = spec.inference_gemm_rows(rp.dtype, rows)
-    projections = {
-        (op.op_name, op.shape_desc): op.timing.p50_ms for op in ops if op.dtype == rp.dtype
-    }
     measured = 0.0
     uses_l2 = False
     for name, k, n, count in spec.inference_projections:
-        latency = projections.get((name, f"M={m},K={k},N={n}"))
+        latency = projections.get((name, GemmShape(M=m, K=k, N=n)))
         if latency is None:
             break
         measured += count * latency
@@ -417,8 +429,6 @@ def _predict_workloads(
     graph_launch_ms: float,
 ) -> list[PredictedWorkloadPoint]:
     predictions: list[PredictedWorkloadPoint] = []
-    a = model_spec.arch
-    num_layers = a.num_hidden_layers
     is_gpu = bool(l0.gpus)
     world_size = max(1, len(l0.gpus))
     active_dtypes = [dt for dt in cfg.workload.dtypes if dt in by_dtype]
@@ -427,23 +437,10 @@ def _predict_workloads(
     train_dtypes: list[str] = [
         dt for dt in active_dtypes if dt in {"bf16", "fp16", "fp32", "fp8_e4m3"}
     ]
-    n_train_kernels_micro = 12 * num_layers + 16
     for dt in train_dtypes:
         rp = by_dtype[dt]
         for pt in cfg.stages.l4_llm.train_points:
-            l0_ideal, l1_floor, _, l2_sum = _estimate_train_l2_components_ms(
-                model_spec=model_spec,
-                dtype=dt,
-                micro_batch_size=pt.micro_batch_size,
-                seq_len=pt.seq_len,
-                grad_accum_steps=pt.grad_accum_steps,
-                rp=rp,
-                l2=l2,
-            )
-            total_toks = pt.micro_batch_size * pt.seq_len * pt.grad_accum_steps
-            w_step = total_toks * model_spec.train_flops_per_token(pt.seq_len)
-            launch_floor = pt.grad_accum_steps * n_train_kernels_micro * eager_launch_ms
-            b4_launch = max(0.0, launch_floor - l2_sum) + launch_floor * 0.15
+            estimate = _estimate_training(model_spec, pt, rp, l2, eager_launch_ms)
             for mode in cfg.stages.l4_llm.dp_modes:
                 if mode != "single_gpu" and world_size < 2:
                     continue
@@ -454,20 +451,18 @@ def _predict_workloads(
                     parallel_mode=mode,
                     world_size=eff_ws,
                     grad_accum_steps=pt.grad_accum_steps,
-                    num_layers=num_layers,
                     l1=l1,
                     l2=l2,
                 )
                 if b5_comm is None:
                     continue
-                pred_ms = l2_sum + b4_launch + b5_comm
-                comp_only = (w_step / (rp.empirical_mamf_tflops * 1e12)) * 1e3
+                pred_ms = estimate.predicted_ms(b5_comm)
                 dominant: Literal["compute", "memory_bw", "comm", "launch"] = "compute"
                 if b5_comm > 0.35 * pred_ms:
                     dominant = "comm"
-                elif launch_floor >= l2_sum:
+                elif estimate.launch_floor_ms >= estimate.operators_ms:
                     dominant = "launch"
-                elif comp_only < 0.85 * l1_floor:
+                elif estimate.compute_ms < 0.85 * estimate.floor_ms:
                     dominant = "memory_bw"
 
                 predictions.append(
@@ -475,8 +470,8 @@ def _predict_workloads(
                         workload_type="train",
                         key=f"{mode}_b{pt.micro_batch_size}_s{pt.seq_len}_ga{pt.grad_accum_steps}",
                         dtype=dt,
-                        l0_ideal_ms=l0_ideal,
-                        l1_floor_ms=l1_floor,
+                        l0_ideal_ms=estimate.ideal_ms,
+                        l1_floor_ms=estimate.floor_ms,
                         predicted_ms=pred_ms,
                         dominant_bound=dominant,
                     )
@@ -495,6 +490,11 @@ def _predict_workloads(
         )
         if base is None:
             continue
+        projections = {
+            (op.op_name, op.shape): op.timing.p50_ms
+            for op in (l2.ops if l2 else [])
+            if op.dtype == dt and isinstance(op.shape, GemmShape)
+        }
         for point in points:
             graph = isinstance(point, InferDecodePointSpec) and stage.use_cuda_graphs and is_gpu
             predictions.append(
@@ -506,7 +506,7 @@ def _predict_workloads(
                     logits_to_keep=stage.logits_to_keep,
                     graph=graph,
                     launch_ms=graph_launch_ms if graph else eager_launch_ms,
-                    ops=l2.ops if l2 is not None else [],
+                    projections=projections,
                 )
             )
     return predictions
@@ -524,60 +524,42 @@ def _build_waterfalls(
 ) -> tuple[dict[str, WaterfallBuckets], list[Anomaly]]:
     waterfalls: dict[str, WaterfallBuckets] = {}
     anomalies: list[Anomaly] = []
-    num_layers = model_spec.arch.num_hidden_layers
-    n_train_kernels_micro = 12 * num_layers + 16
 
     for row in l4.train_rows:
         if row.dtype not in by_dtype:
             continue
-        rp = by_dtype[row.dtype]
-        l0_ideal_ms, l1_floor_ms, l2_sat_ms, l2_op_sum_ms = _estimate_train_l2_components_ms(
-            model_spec=model_spec,
-            dtype=row.dtype,
-            micro_batch_size=row.micro_batch_size,
-            seq_len=row.seq_len,
-            grad_accum_steps=row.grad_accum_steps,
-            rp=rp,
-            l2=l2,
-        )
-
-        # Keep signed deltas: an apparent spec exceedance merits inspection.
-        b1_droop_ms = l1_floor_ms - l0_ideal_ms if l0_ideal_ms is not None else 0.0
-        b2_kernel_ms = max(0.0, l2_sat_ms - l1_floor_ms)
-        b3_wave_ms = max(0.0, l2_op_sum_ms - l2_sat_ms)
-
-        launch_floor_ms = row.grad_accum_steps * n_train_kernels_micro * eager_launch_ms
-        b4_launch_ms = max(0.0, launch_floor_ms - l2_op_sum_ms) + launch_floor_ms * 0.15
-
         b5_comm_ms = _estimate_exposed_comm_ms(
             model_spec=model_spec,
             dtype=row.dtype,
             parallel_mode=row.parallel_mode,
             world_size=row.world_size,
             grad_accum_steps=row.grad_accum_steps,
-            num_layers=num_layers,
             l1=l1,
             l2=l2,
         )
         if b5_comm_ms is None:
             continue
 
-        l3_pred_ms = l2_op_sum_ms + b4_launch_ms + b5_comm_ms
+        estimate = _estimate_training(model_spec, row, by_dtype[row.dtype], l2, eager_launch_ms)
+        l3_pred_ms = estimate.predicted_ms(b5_comm_ms)
         l4_meas_ms = float(row.timing.p50_ms)
         b6_residual_ms = l4_meas_ms - l3_pred_ms
         residual_pct = (b6_residual_ms / max(l4_meas_ms, 1e-9)) * 100.0
 
         key = row.regime_key
         waterfalls[key] = WaterfallBuckets(
-            l0_ideal_ms=l0_ideal_ms,
-            l1_empirical_floor_ms=l1_floor_ms,
-            b1_thermal_clock_droop_ms=b1_droop_ms,
-            b2_kernel_maturity_ms=b2_kernel_ms,
-            b3_wave_epilogue_quant_ms=b3_wave_ms,
-            b4_cpu_framework_launch_ms=b4_launch_ms,
+            l0_ideal_ms=estimate.ideal_ms,
+            l1_empirical_floor_ms=estimate.floor_ms,
+            # Keep signed deltas: an apparent spec exceedance merits inspection.
+            b1_thermal_clock_droop_ms=(
+                estimate.floor_ms - estimate.ideal_ms if estimate.ideal_ms is not None else 0.0
+            ),
+            b2_kernel_maturity_ms=estimate.saturated_ms - estimate.floor_ms,
+            b3_wave_epilogue_quant_ms=estimate.operators_ms - estimate.saturated_ms,
+            b4_cpu_framework_launch_ms=estimate.launch_ms,
             b5_exposed_comm_contention_ms=b5_comm_ms,
             b6_mem_sync_residual_ms=b6_residual_ms,
-            l2_op_sum_ms=l2_op_sum_ms,
+            l2_op_sum_ms=estimate.operators_ms,
             l3_predicted_ms=l3_pred_ms,
             l4_measured_ms=l4_meas_ms,
             l3_to_l4_residual_pct=residual_pct,
