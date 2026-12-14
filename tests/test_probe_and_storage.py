@@ -143,8 +143,21 @@ def test_external_runner_output_parsers() -> None:
     assert len(nccl_rows) == 2
     assert nccl_rows[0].size_bytes == 26_214_400
     assert nccl_rows[0].busbw_gbps == 645.22
+    assert nccl_rows[0].tool_time_us == 71.1 and nccl_rows[0].latency_p50_us is None
     assert nccl_rows[0].label is not None and "DDP" in nccl_rows[0].label
     assert nccl_rows[1].label is not None and "Qwen3-1.7B" in nccl_rows[1].label
+
+    for invalid in (
+        "71.2 368 644 1",
+        "71.2 nan 644 0",
+        "71.2 368 0 0",
+        "71.2 368 644 N/A",
+        "71.2 368 644 1 71.1 368 645 N/A",
+        "71.2 368 644 0 71.1 368 645 1",
+    ):
+        assert not parse_nccl_tests_stdout(
+            f"4096 2048 bf16 sum -1 {invalid}", collective="AllReduce", ranks=2
+        )
 
     sample_ib_bw = """
 ---------------------------------------------------------------------------------------

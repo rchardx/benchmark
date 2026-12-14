@@ -12,7 +12,7 @@ from rich.table import Table
 from rich.text import Text
 
 from bench.core.models import Anomaly, BenchmarkRunBundle, L0ProbeResult
-from bench.reporting.markdown_report import batch_label, cpu_triad_gbps
+from bench.reporting.markdown_report import batch_label, collective_latency, cpu_triad_gbps
 from bench.reporting.step_time import step_time_components
 
 
@@ -238,7 +238,7 @@ def render_run_dashboard(
                 expand=False,
             )
             t1b.add_column("Probe / Collective Operating Point")
-            t1b.add_column("Latency (p50)", justify="right")
+            t1b.add_column("Latency", justify="right")
             t1b.add_column("algbw", justify="right")
             t1b.add_column("busbw / Overlap", justify="right")
             t1b.add_column("Symmetry / Jitter", justify="right")
@@ -275,14 +275,9 @@ def render_run_dashboard(
                     )
                     lbl = f" ({r.label})" if r.label else ""
                     jit = f"p99 {r.jitter_p99_over_p50:.2f}x" if r.jitter_p99_over_p50 else "n/a"
-                    lat_s = (
-                        f"{r.latency_p50_us / 1000:.2f} ms"
-                        if r.latency_p50_us >= 1000.0
-                        else f"{r.latency_p50_us:.1f} us"
-                    )
                     t1b.add_row(
                         f"{r.collective} · {sz_str}{lbl}",
-                        lat_s,
+                        collective_latency(r),
                         f"{r.algbw_gbps:.1f} GB/s",
                         f"{r.busbw_gbps:.1f} GB/s",
                         jit,

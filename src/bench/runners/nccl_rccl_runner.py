@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import math
+import os
 import subprocess
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 
-from bench.core.models import BackendName, CollectivePointRow
+from bench.core.models import DDP_BUCKET_BYTES, FSDP_LAYER_BYTES, BackendName, CollectivePointRow
 from bench.runners.plugins import find_external_binary
 
 _COLLECTIVE_BIN_MAP: dict[str, str] = {
@@ -21,8 +23,8 @@ _COLLECTIVE_BIN_MAP: dict[str, str] = {
 }
 
 SPOTLIGHT_COLLECTIVE_LABELS: dict[int, str] = {
-    26_214_400: "PyTorch DDP Default Bucket (25 MiB)",
-    100_663_296: "1 Qwen3-1.7B BF16 Layer (96 MiB)",
+    DDP_BUCKET_BYTES: "PyTorch DDP Default Bucket (25 MiB)",
+    FSDP_LAYER_BYTES: "1 Qwen3-1.7B BF16 Layer (96 MiB)",
     104_857_600: "~1 Qwen3-1.7B BF16 Layer (100 MiB)",
     3_441_150_000: "Full Qwen3-1.7B BF16 Grads (3.44 GB)",
 }
@@ -68,31 +70,20 @@ def parse_nccl_tests_stdout(
             continue
         try:
             size_b = int(parts[0])
-            # Standard columns after header:
-            # 0:size 1:count 2:type 3:redop 4:root 5:oop_time_us 6:oop_algbw 7:oop_busbw 8:oop_wrong
-            # 9:ip_time_us 10:ip_algbw 11:ip_busbw [12:ip_wrong]
-            # Note: some collectives (e.g. all_gather / alltoall) omit `root` or `redop` -> check from tail/numeric positions!
-            if (
-                len(parts) >= 12
-                and _is_float(parts[-4])
-                and _is_float(parts[-3])
-                and _is_float(parts[-2])
-            ):
-                ip_time_us = float(parts[-4])
-                ip_algbw = float(parts[-3])
-                ip_busbw = float(parts[-2])
-                oop_time_us = float(parts[-8]) if _is_float(parts[-8]) else ip_time_us
-                oop_algbw = float(parts[-7]) if _is_float(parts[-7]) else ip_algbw
-                oop_busbw = float(parts[-6]) if _is_float(parts[-6]) else ip_busbw
-                time_us = ip_time_us if ip_algbw > 0 else oop_time_us
-                algbw = ip_algbw if ip_algbw > 0 else oop_algbw
-                busbw = ip_busbw if ip_algbw > 0 else oop_busbw
-            else:
-                # Single mode output (-c 0 or -z): last 4 tokens are time_us, algbw, busbw, #wrong
-                time_us = float(parts[-4])
-                algbw = float(parts[-3])
-                busbw = float(parts[-2])
-        except (ValueError, IndexError):
+            # Each mode ends with time, algbw, busbw and the validation error count.
+            # AllToAll cannot validate in-place; use the checked out-of-place mode.
+            if len(parts) >= 12 and int(parts[-5]) != 0:
+                continue
+            if len(parts) >= 12 and parts[-1] == "N/A":
+                parts = parts[:-4]
+            if int(parts[-1]) != 0:
+                continue
+            time_us, algbw, busbw = map(float, parts[-4:-1])
+            if len(parts) >= 12 and algbw == 0:
+                time_us, algbw, busbw = map(float, parts[-8:-5])
+        except ValueError:
+            continue
+        if not all(math.isfinite(v) and v > 0 for v in (time_us, algbw, busbw)):
             continue
 
         rows.append(
@@ -103,19 +94,11 @@ def parse_nccl_tests_stdout(
                 ranks=ranks,
                 algbw_gbps=round(algbw, 3),
                 busbw_gbps=round(busbw, 3),
-                latency_p50_us=round(time_us, 2),
+                tool_time_us=round(time_us, 2),
                 backend_runner=runner_name,
             )
         )
     return rows
-
-
-def _is_float(token: str) -> bool:
-    try:
-        float(token)
-        return True
-    except ValueError:
-        return False
 
 
 def run_nccl_rccl_test(
@@ -128,6 +111,7 @@ def run_nccl_rccl_test(
     iters: int = 40,
     warmup: int = 10,
     timeout_s: float = 180.0,
+    extra_env: Mapping[str, str] | None = None,
 ) -> list[CollectivePointRow] | None:
     """Invoke `nccl-tests` / `rccl-tests` binary if installed; return `None` when absent."""
     if ngpus < 2 or not sizes_bytes:
@@ -137,41 +121,41 @@ def run_nccl_rccl_test(
         return None
 
     runner_name = "rccl-tests" if backend == "rocm" else "nccl-tests"
-    min_b = max(4, min(sizes_bytes))
-    max_b = max(sizes_bytes)
-    cmd = [
-        binary,
-        "-b",
-        str(min_b),
-        "-e",
-        str(max_b),
-        "-f",
-        "2",
-        "-g",
-        str(ngpus),
-        "-d",
-        dtype,
-        "-n",
-        str(iters),
-        "-w",
-        str(warmup),
-    ]
-    try:
-        proc = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            timeout=timeout_s,
-            check=False,
+    # A geometric sweep skips the DDP bucket and other non-power-of-two payloads.
+    rows: list[CollectivePointRow] = []
+    for size in sizes_bytes:
+        cmd = [
+            binary,
+            "-b",
+            str(size),
+            "-e",
+            str(size),
+            "-g",
+            str(ngpus),
+            "-d",
+            dtype,
+            "-n",
+            str(iters),
+            "-w",
+            str(warmup),
+        ]
+        try:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=timeout_s,
+                check=False,
+                env={**os.environ, **extra_env} if extra_env else None,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if proc.returncode != 0:
+            return None
+        points = parse_nccl_tests_stdout(
+            proc.stdout, collective=collective, ranks=ngpus, runner_name=runner_name
         )
-    except (OSError, subprocess.SubprocessError):
-        return None
-    if proc.returncode != 0:
-        return None
-    rows = parse_nccl_tests_stdout(
-        proc.stdout,
-        collective=collective,
-        ranks=ngpus,
-        runner_name=runner_name,
-    )
-    return rows or None
+        if len(points) != 1 or points[0].size_bytes != size:
+            return None
+        rows.extend(points)
+    return rows

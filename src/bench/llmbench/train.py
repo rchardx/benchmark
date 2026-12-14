@@ -20,6 +20,7 @@ from torch import nn
 
 from bench.config.schemas import BenchmarkConfig, ModelSpec, TrainPointSpec
 from bench.core.models import (
+    DDP_BUCKET_BYTES,
     Anomaly,
     L0ProbeResult,
     L1MicroResult,
@@ -128,7 +129,7 @@ def _build_train_row(
         else None
     )
 
-    comm_vol_gb, isolated_comm_ms = estimate_dp_communication(
+    comm_vol_gb, collective_ms = estimate_dp_communication(
         l1=l1,
         model_spec=model_spec,
         dtype=dtype,
@@ -137,6 +138,7 @@ def _build_train_row(
         grad_accum_steps=pt.grad_accum_steps,
     )
 
+    isolated_comm_ms = sum(collective_ms.values()) if collective_ms else None
     weak_scale_pct: float | None = None
     exposed_comm_ms: float | None = None
     comm_overlap_pct: float | None = None
@@ -422,12 +424,13 @@ def _dp_worker_entry(
     dtype: str,
     result_file: str,
 ) -> None:
+    cfg = BenchmarkConfig.model_validate(cfg_dump)
+    os.environ.update(cfg.execution.inject_comm_env)
     os.environ["MASTER_ADDR"] = "127.0.0.1"
     os.environ["MASTER_PORT"] = str(master_port)
     dist.init_process_group(backend=backend, rank=rank, world_size=world_size)
 
     try:
-        cfg = BenchmarkConfig.model_validate(cfg_dump)
         model_spec = ModelSpec.model_validate(spec_dump)
         use_cuda = backend == "nccl" and torch.cuda.is_available()
         if use_cuda:
@@ -464,7 +467,7 @@ def _dp_worker_entry(
 
             dp_model: Any
             if mode == "ddp":
-                ddp_kwargs: dict[str, Any] = {"bucket_cap_mb": 25}
+                ddp_kwargs: dict[str, Any] = {"bucket_cap_mb": DDP_BUCKET_BYTES // 1024**2}
                 if use_cuda:
                     ddp_kwargs["device_ids"] = [rank]
                 dp_model = nn.parallel.DistributedDataParallel(base_model, **ddp_kwargs)

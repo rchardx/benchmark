@@ -6,7 +6,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from pydantic_settings import BaseSettings, PydanticBaseSettingsSource, SettingsConfigDict
@@ -275,7 +275,7 @@ class L1StageConfig(StrictModel):
     run_gpu: bool = True
     run_interconnect: bool = True
     run_collectives: bool = True
-    collective_sizes_bytes: tuple[int, ...] = (
+    collective_sizes_bytes: tuple[Annotated[int, Field(gt=0)], ...] = (
         4096,
         65536,
         1048576,
@@ -293,7 +293,11 @@ class L2StageConfig(StrictModel):
     token_counts: tuple[int, ...] = (2048, 8192, 32768)
     seq_lengths: tuple[int, ...] = (2048, 4096, 8192, 32768)
     run_comm_overlap: bool = True
-    overlap_msg_sizes_bytes: tuple[int, ...] = (26214400, 100663296, 104857600)
+    overlap_msg_sizes_bytes: tuple[Annotated[int, Field(gt=0, multiple_of=2)], ...] = (
+        26214400,
+        100663296,
+        104857600,
+    )
 
 
 class L3StageConfig(StrictModel):

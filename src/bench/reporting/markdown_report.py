@@ -6,6 +6,7 @@ from bench.config.schemas import DTYPE_EFFECTIVE_BYTES
 from bench.core.models import (
     BatchRow,
     BenchmarkRunBundle,
+    CollectivePointRow,
     InferRow,
     L1MicroResult,
     L3RooflineResult,
@@ -18,6 +19,13 @@ def _fmt(val: float | None, spec: str = ".2f", suffix: str = "") -> str:
     if val is None:
         return "n/a"
     return f"{val:{spec}}{suffix}"
+
+
+def collective_latency(row: CollectivePointRow) -> str:
+    """External tools report a time without a sample distribution."""
+    if row.tool_time_us is not None:
+        return f"{row.tool_time_us:.2f} us ({row.backend_runner})"
+    return _fmt(row.latency_p50_us, ".2f", " us (p50)")
 
 
 def operator_latency(timing: TimingSummary) -> str:
@@ -266,7 +274,7 @@ def generate_markdown_report(bundle: BenchmarkRunBundle) -> str:
                     "",
                     "### Inter-GPU Collective Communication Curve",
                     "",
-                    "| Collective | Payload Size | Role | Latency (p50) | algbw | busbw | p99/p50 |",
+                    "| Collective | Payload Size | Role | Latency | algbw | busbw | p99/p50 |",
                     "| --- | --- | --- | --- | --- | --- | --- |",
                 ]
             )
@@ -281,7 +289,7 @@ def generate_markdown_report(bundle: BenchmarkRunBundle) -> str:
                     )
                 )
                 lines.append(
-                    f"| `{r.collective}` | `{sz}` | {r.label or '-'} | `{r.latency_p50_us:.1f} us` | {r.algbw_gbps:.1f} GB/s | **{r.busbw_gbps:.1f} GB/s** | {_fmt(r.jitter_p99_over_p50, '.2f', 'x')} |"
+                    f"| `{r.collective}` | `{sz}` | {r.label or '-'} | `{collective_latency(r)}` | {r.algbw_gbps:.1f} GB/s | **{r.busbw_gbps:.1f} GB/s** | {_fmt(r.jitter_p99_over_p50, '.2f', 'x')} |"
                 )
 
         if l1.filesystems:

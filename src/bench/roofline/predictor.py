@@ -13,6 +13,8 @@ from bench.config.schemas import (
     ModelSpec,
 )
 from bench.core.models import (
+    DDP_BUCKET_BYTES,
+    FSDP_LAYER_BYTES,
     Anomaly,
     L0ProbeResult,
     L1MicroResult,
@@ -270,7 +272,7 @@ def _estimate_exposed_comm_ms(
     if world_size <= 1 or parallel_mode == "single_gpu":
         return 0.0
 
-    _, total_comm_ms = estimate_dp_communication(
+    _, collective_ms = estimate_dp_communication(
         model_spec=model_spec,
         dtype=dtype,
         parallel_mode=parallel_mode,
@@ -278,37 +280,31 @@ def _estimate_exposed_comm_ms(
         grad_accum_steps=grad_accum_steps,
         l1=l1,
     )
-    if total_comm_ms is None:
+    if collective_ms is None:
         return None
 
-    overlap_eff = 0.85
-    contention_frac = 0.035
-    if l2 is not None and l2.comm_overlaps:
-        overlap_eff = sum(r.overlap_efficiency_pct for r in l2.comm_overlaps) / (
-            100.0 * len(l2.comm_overlaps)
-        )
-        contention_frac = sum(r.sm_contention_slowdown_pct for r in l2.comm_overlaps) / (
-            100.0 * len(l2.comm_overlaps)
-        )
-
-    if parallel_mode == "ddp":
-        # The first 25 MiB bucket is exposed even when subsequent buckets overlap.
-        comm_dtype = "bf16" if dtype == "fp8_e4m3" else dtype
-        first_bucket_ms = total_comm_ms * min(
-            1.0, (25 * 1024**2) / model_spec.weight_bytes(comm_dtype)
-        )
-        remaining_ms = total_comm_ms - first_bucket_ms
-        return (
-            first_bucket_ms + remaining_ms * (1.0 - overlap_eff) + total_comm_ms * contention_frac
-        )
-
-    layer0_ag_ms = total_comm_ms / max(1.0, float(num_layers * (2 * grad_accum_steps + 1)))
-    remaining_ms = max(0.0, total_comm_ms - grad_accum_steps * layer0_ag_ms)
-    return (
-        grad_accum_steps * layer0_ag_ms
-        + remaining_ms * (1.0 - overlap_eff)
-        + total_comm_ms * contention_frac
-    )
+    # A different collective, payload or rank count cannot calibrate this step.
+    # Older rows lack a rank count and may have timed peer copies.
+    overlaps = {
+        (r.collective.replace("_", "").lower(), r.msg_size_bytes): r
+        for r in (l2.comm_overlaps if l2 else [])
+        if r.ranks == world_size and model_spec.base_dtype(dtype) == "bf16"
+    }
+    exposed_ms = 0.0
+    for name, duration in collective_ms.items():
+        if name == "allreduce":
+            size = DDP_BUCKET_BYTES
+            weights = model_spec.weight_bytes(model_spec.base_dtype(dtype))
+            first = duration * min(1.0, size / weights)
+        else:
+            size = FSDP_LAYER_BYTES
+            # The first of two gathers per layer is exposed on each micro-step.
+            first = duration / (2 * num_layers) if name == "allgather" else 0.0
+        row = overlaps.get((name, size))
+        overlap = row.overlap_efficiency_pct / 100 if row else 0.85
+        contention = row.sm_contention_slowdown_pct / 100 if row else 0.035
+        exposed_ms += first + (duration - first) * (1 - overlap + contention)
+    return exposed_ms
 
 
 def _predict_inference(

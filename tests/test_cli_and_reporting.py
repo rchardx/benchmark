@@ -242,8 +242,8 @@ def _make_dp8_stage_runners(tmp_mount: Path, *, with_warning: bool = True) -> St
                     ranks=8,
                     algbw_gbps=452.0,
                     busbw_gbps=791.0,
-                    latency_p50_us=7613.0,
-                    jitter_p99_over_p50=1.03,
+                    tool_time_us=7613.0,
+                    backend_runner="nccl-tests",
                 ),
                 CollectivePointRow(
                     collective="AllToAll",
@@ -747,6 +747,14 @@ def test_orchestrator_full_export_and_offline_html_parquet(tmp_path: Path) -> No
     # Verify Parquet tables read cleanly via PyArrow
     metrics_tbl = pq.read_table(run_dir / "metrics.parquet")
     telem_tbl = pq.read_table(run_dir / "telemetry.parquet")
+    assert "7613.00 us (nccl-tests)" in md_text and "7613.00 us (nccl-tests)" in html_text
+    times = {
+        r["name"]: (r["p50_ms"], r["tool_time_ms"])
+        for r in metrics_tbl.to_pylist()
+        if r["category"] == "collective"
+    }
+    assert times["AllReduce_3441150000"] == (None, 7.613)
+    assert times["AllReduce_26214400"] == (pytest.approx(0.07123), None)
     assert metrics_tbl.num_rows >= 8
     assert telem_tbl.num_rows == 6
 

@@ -7,7 +7,7 @@ import os
 import time
 from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from unittest.mock import Mock, patch
 
 import pytest
@@ -16,6 +16,7 @@ import torch.nn.functional as F
 
 from bench.config.schemas import (
     BenchmarkConfig,
+    ExecutionTopologyConfig,
     InferDecodePointSpec,
     InferPrefillPointSpec,
     L2StageConfig,
@@ -31,6 +32,7 @@ from bench.config.schemas import (
 from bench.core.models import (
     CollectivePointRow,
     CollectivesResult,
+    CommOverlapRow,
     CpuMicroResult,
     CpuSpec,
     EnvironmentFingerprint,
@@ -39,6 +41,7 @@ from bench.core.models import (
     InferRow,
     L0ProbeResult,
     L1MicroResult,
+    L2OpResult,
     L4LLMResult,
     TimingSummary,
     TrainRow,
@@ -51,8 +54,12 @@ from bench.llmbench import (
     run_l4_llmbench,
     train,
 )
+from bench.microbench.network.suite import run_local_ranks
 from bench.opbench import measure_stream_overlap, run_l2_opbench
+from bench.opbench import suite as opbench
+from bench.probe.auto_discover import discover_gpus
 from bench.roofline import run_l3_roofline
+from bench.roofline.predictor import _estimate_exposed_comm_ms
 
 
 def _fast_stats(*, flush_llc: bool = True, min_cold_mb: int = 32) -> StatisticalRigorConfig:
@@ -305,6 +312,113 @@ def test_l2_opbench_cpu_graceful_dtype_filtering_and_stream_overlap() -> None:
     assert ov.serial_sum_ms == pytest.approx(ov.gemm_alone_ms + ov.comm_alone_ms)
     assert 0.0 <= ov.overlap_efficiency_pct <= 100.0
     assert ov.sm_contention_slowdown_pct >= 0.0
+
+
+def test_configured_overlap_uses_a_real_process_group(monkeypatch: pytest.MonkeyPatch) -> None:
+    cfg = BenchmarkConfig(
+        execution=ExecutionTopologyConfig(inject_comm_env={"GLOO_SOCKET_IFNAME": "lo"}),
+        workload=WorkloadConfig(stats=_fast_stats()),
+        stages=SuiteStagesConfig(
+            l2_opbench=L2StageConfig(overlap_msg_sizes_bytes=(4096, 96 * 1024**2, 16384))
+        ),
+    )
+    l0 = _cpu_only_l0()
+    l0.backend, l0.gpus, _ = discover_gpus(mock_gpus=2)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 2)
+    monkeypatch.setattr(torch.distributed, "is_nccl_available", lambda: False)
+    run = partial(
+        opbench._benchmark_multi_gpu_overlaps,
+        cfg=cfg,
+        model_spec=_tiny_qwen_spec(),
+        l0=l0,
+        device=torch.device("cuda:0"),
+    )
+    assert run() == []
+
+    # Use the same local launcher with two real Gloo ranks on CPU.
+    monkeypatch.setenv("GLOO_SOCKET_IFNAME", "missing_interface")
+
+    def launch(
+        measure: Any, *, world_size: int, backend: str, extra_env: dict[str, str]
+    ) -> list[CommOverlapRow]:
+        assert world_size == 2 and backend == "nccl"
+        return run_local_ranks(measure, world_size=world_size, backend="gloo", extra_env=extra_env)
+
+    monkeypatch.setattr(torch.distributed, "is_nccl_available", lambda: True)
+    monkeypatch.setattr(opbench, "run_local_ranks", launch)
+    rows = run()
+    assert os.environ["GLOO_SOCKET_IFNAME"] == "missing_interface"
+    assert [(r.collective, r.ranks, r.msg_size_bytes) for r in rows] == [
+        ("all_reduce", 2, 4096),
+        ("all_gather", 2, 96 * 1024**2),
+        ("reduce_scatter", 2, 96 * 1024**2),
+        ("all_reduce", 2, 16384),
+    ]
+    assert all(r.comm_alone_ms > 0 and r.gemm_alone_ms > 0 for r in rows)
+
+
+def test_overlap_calibration_matches_operation_payload_and_ranks() -> None:
+    spec = ModelSpec()
+    l1 = L1MicroResult(
+        cpu=CpuMicroResult(),
+        collectives=CollectivesResult(
+            rows=[
+                CollectivePointRow(
+                    collective=name,
+                    size_bytes=26214400,
+                    ranks=8,
+                    algbw_gbps=50,
+                    busbw_gbps=100,
+                    latency_p50_us=250,
+                )
+                for name in ("AllReduce", "AllGather", "ReduceScatter")
+            ]
+        ),
+    )
+
+    def predict(mode: Literal["ddp", "fsdp2"], *rows: CommOverlapRow, dtype: str = "bf16") -> float:
+        ms = _estimate_exposed_comm_ms(
+            model_spec=spec,
+            dtype=dtype,
+            parallel_mode=mode,
+            world_size=8,
+            grad_accum_steps=1,
+            num_layers=spec.arch.num_hidden_layers,
+            l1=l1,
+            l2=L2OpResult(comm_overlaps=list(rows)),
+        )
+        assert ms is not None
+        return ms
+
+    def sample(concurrent_us: int) -> CommOverlapRow:
+        # Solo GEMM and communication each take 1 ms.
+        ticks = [0, 1000, 1000, 2000, 2000, 2000 + concurrent_us]
+        with patch.object(time, "perf_counter_ns", side_effect=[t * 1000 for t in ticks]):
+            return measure_stream_overlap(
+                lambda: None, lambda: None, ranks=8, warmup_iters=0, measure_iters=1
+            )
+
+    isolated = spec.weight_bytes("bf16") * 2 * 7 / 8 / 100e6
+    first = isolated * (25 * 1024**2) / spec.weight_bytes("bf16")
+    ar = sample(2000)
+    assert predict("ddp", ar) == pytest.approx(isolated)
+    assert predict("ddp", sample(1000)) == pytest.approx(first)
+    assert predict("ddp", sample(1500)) == pytest.approx(first + (isolated - first) / 2)
+    assert predict("ddp", sample(2500)) == pytest.approx(first + (isolated - first) * 1.5)
+    rs = ar.model_copy(update={"collective": "reduce_scatter", "msg_size_bytes": 96 * 1024**2})
+    ag = rs.model_copy(update={"collective": "all_gather"})
+    assert predict("ddp", ar) > predict("ddp")
+    assert predict("ddp", ar, dtype="fp32") == predict("ddp", dtype="fp32")
+    assert predict(
+        "ddp",
+        rs,
+        ag,
+        ar.model_copy(update={"ranks": None}),
+        ar.model_copy(update={"ranks": 4}),
+        ar.model_copy(update={"msg_size_bytes": 4096}),
+    ) == predict("ddp")
+    assert predict("fsdp2", ar) == predict("fsdp2")
+    assert predict("fsdp2", ag, rs) > predict("fsdp2", ag) > predict("fsdp2", rs) > predict("fsdp2")
 
 
 def test_l3_roofline_waterfall_exact_closure_and_residual_anomaly() -> None:
@@ -598,7 +712,14 @@ def test_dp_fp8_conversion_failure_on_any_rank_skips_before_wrapping(
         assert op == train.dist.ReduceOp.MIN and ready.item() == int(local_success)
         ready.zero_()
 
-    monkeypatch.setattr(train.dist, "init_process_group", Mock())
+    cfg = BenchmarkConfig(
+        execution=ExecutionTopologyConfig(inject_comm_env={"NCCL_P2P_DISABLE": "1"})
+    )
+
+    def init(**kwargs: object) -> None:
+        assert os.environ["NCCL_P2P_DISABLE"] == "1"
+
+    monkeypatch.setattr(train.dist, "init_process_group", init)
     monkeypatch.setattr(train.dist, "destroy_process_group", Mock())
     monkeypatch.setattr(train.dist, "all_reduce", peer_failed)
     monkeypatch.setattr(torch, "set_num_threads", Mock())
@@ -613,7 +734,7 @@ def test_dp_fp8_conversion_failure_on_any_rank_skips_before_wrapping(
             2,
             12345,
             "gloo",
-            BenchmarkConfig().model_dump(),
+            cfg.model_dump(),
             _tiny_qwen_spec().model_dump(),
             ("ddp", "fsdp2"),
             "fp8_e4m3",
