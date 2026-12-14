@@ -69,6 +69,8 @@ from bench.reporting import (
     render_probe_summary,
     render_run_dashboard,
 )
+from bench.reporting.html_report import build_filesystem_figure
+from bench.reporting.metrics import percent_of_peak
 
 
 def _sample_timing(p50: float) -> TimingSummary:
@@ -649,7 +651,15 @@ def test_orchestrator_full_export_and_offline_html_parquet(
     assert "GPU memory temp" in html_text and "256MB_VRAM" in html_text
 
     assert bundle.l2 is not None and load_run_bundle(run_dir).l2 == bundle.l2
-    timing = bundle.l2.ops[0].timing
+    gemm, activation, norm = bundle.l2.ops
+    timing = gemm.timing
+    # GEMM always reports compute; other operators switch at 16 FLOP/byte.
+    for op, intensity, expected in (
+        (gemm, 1.0, (1812.0, "TFLOPS")),
+        (activation, 16.0, (1716.7, "TFLOPS")),
+        (norm, 15.99, (6720.0, "GB/s")),
+    ):
+        assert op.model_copy(update={"arithmetic_intensity": intensity}).throughput == expected
     for report in (md_text, html_text):
         assert "Where Does Training Step Time Go?" in report and "Loss Waterfall" not in report
         assert "1716.70 TFLOPS" in report and "6720.0 GB/s" in report
@@ -692,6 +702,11 @@ def test_orchestrator_full_export_and_offline_html_parquet(
     single.l4 = bundle.l4.model_copy(update={"train_rows": [train]})
     single.l1 = bundle.l1.model_copy()
     single.l1.cpu = CpuMicroResult(stream_triad_gbps=0.0)
+    buffered, direct = bundle.l1.filesystems
+    single.l1.filesystems = [
+        buffered,
+        direct.model_copy(update={"seq_read_4m_cold_gbps": 0.0, "warm_over_cold_read_ratio": None}),
+    ]
     single.l1.collectives = None
     single.l1.interconnect = InterconnectP2PResult(
         host_to_device_pinned_gbps=55, device_to_host_pinned_gbps=54
@@ -715,12 +730,25 @@ def test_orchestrator_full_export_and_offline_html_parquet(
     assert "Cross-Stage Hardware Efficiency (% of Ceiling)" in single_html
     single_metrics = pq.read_table(single_dir / "metrics.parquet").to_pylist()
     assert not any(r["category"] == "cpu_memory" for r in single_metrics)
+    cold_rates = [
+        r["throughput"] for r in single_metrics if r["category"] == "filesystem_cold_read"
+    ]
+    assert cold_rates == [None, 0.0]
+    figure = build_filesystem_figure(single)
+    assert figure is not None
+    cold_trace = next(t for t in figure.data if t.name == "Seq read 4M cold (O_DIRECT)")
+    assert list(cold_trace.y) == cold_rates
+    assert list(cold_trace.text) == ["n/a", "0.00"]
+    assert "native_buffered</td><td>n/a</td>" in single_html
+    assert "native_odirect</td><td>0.00 GB/s</td>" in single_html
     assert "GPU BabelStream Triad (vs. L0 spec BW)" in single_html
     assert "CPU STREAM Triad (vs. L0 spec BW)" not in single_html
     assert 'CPU STREAM Triad</div><div class="kpi-value">n/a</div>' in single_html
     assert "STREAM Triad</td><td>1228.8 GB/s</td><td>n/a</td><td>n/a</td>" in single_html
     single_md = (single_dir / "summary.md").read_text(encoding="utf-8")
     assert "| System STREAM Triad | 1228.8 GB/s | **n/a** |" in single_md
+    assert "| `xfs` | **n/a** |" in single_md
+    assert "| `nfs4` | **0.00 GB/s** |" in single_md
     assert "Memory Hierarchy Pointer-Chasing Latency Ladder" in single_html
     assert "Requires >= 2 GPUs" not in single_html
     assert 'class="pill mfu"' not in single_html  # No row matches the FSDP2 waterfall.
@@ -750,6 +778,13 @@ def test_orchestrator_full_export_and_offline_html_parquet(
         "L4_llmbench",
         "L3_roofline",
     ]
+
+
+def test_efficiency_requires_a_positive_ceiling_but_allows_zero_measurements() -> None:
+    assert percent_of_peak(None, 100) is None
+    assert percent_of_peak(0, 100) == 0
+    assert percent_of_peak(10, 0) is None
+    assert percent_of_peak(10, None) is None
 
 
 def test_batch_search_preserves_presets_and_reports_observed_results(
