@@ -212,7 +212,7 @@ def run_collectives_microbench(
     if n_gpus < 2:
         return None
 
-    is_quick = cfg.suite in ("quick", "quick-health") or cfg.workload.stats.min_measure_ms <= 150.0
+    is_quick = cfg.quick_microbench
     min_free_vram = min(
         (torch.cuda.mem_get_info(i)[0] for i in range(n_gpus)),
         default=4 * (1024**3),

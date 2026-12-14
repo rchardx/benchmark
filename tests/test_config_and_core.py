@@ -18,7 +18,6 @@ from bench.config import (
     load_model_spec,
     load_reference_card,
     load_suite_preset,
-    parse_dot_overrides,
 )
 from bench.core import (
     AgentDigest,
@@ -99,31 +98,30 @@ def test_all_shipped_suites_and_reference_cards_validate() -> None:
         assert card.memory_bw_gbps > 0
 
 
-def test_dot_overrides_and_env_precedence() -> None:
-    parsed = parse_dot_overrides(
-        [
-            "workload.dtypes=[bf16,fp8_e4m3]",
-            "workload.stats.target_cv_pct=0.5",
-            "stages.l1_micro.stability.burn_duration_seconds=12.5",
-        ]
-    )
-    assert parsed["workload"]["dtypes"] == ["bf16", "fp8_e4m3"]
-    assert parsed["workload"]["stats"]["target_cv_pct"] == 0.5
+def test_config_precedence(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("BENCH_RUN_NAME", "ambient")
+    path = tmp_path / "config.toml"
+    path.write_text('suite = "quick"')
+    env = {"BENCH_SUITE": "micro-only"}
+    micro = load_benchmark_config(suite="micro-only", environ={})
+    assert micro.run_name == "auto"
+    assert load_benchmark_config(config_path=path, environ=env) == micro
+    assert load_benchmark_config(suite="standard", environ=env) == load_benchmark_config(environ={})
+    assert load_benchmark_config(dot_overrides=["suite=micro-full"], environ={}) == micro
 
     cfg = load_benchmark_config(
-        suite="quick",
+        config_path=path,
         fs_mounts=["/tmp"],
-        dot_overrides=[
-            "workload.dtypes=[bf16]",
-            "workload.stats.target_cv_pct=0.75",
-        ],
+        dot_overrides=["workload.dtypes=[bf16]", "workload.stats.target_cv_pct=0.75"],
         environ={"BENCH_WORKLOAD__SEED": "999", "BENCH_WORKLOAD__STATS__TARGET_CV_PCT": "3.0"},
     )
+    assert cfg.suite == "quick"
     assert cfg.workload.seed == 999
-    # CLI dot-override beats env var
     assert cfg.workload.stats.target_cv_pct == 0.75
     assert cfg.workload.dtypes == ("bf16",)
     assert cfg.stages.l1_micro.filesystem.mounts == ("/tmp",)
+    with pytest.raises(ValueError, match="execution.device_ids"):
+        load_benchmark_config(dot_overrides=["execution.device_ids=[0]"])
 
 
 def test_autoscale_for_small_gpu_cpu_and_multi_gpu_cluster() -> None:

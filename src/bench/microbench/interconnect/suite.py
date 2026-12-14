@@ -310,7 +310,7 @@ def run_interconnect_microbench(
     if n_gpus <= 0:
         return None
 
-    is_quick = cfg.suite in ("quick", "quick-health") or cfg.workload.stats.min_measure_ms <= 150.0
+    is_quick = cfg.quick_microbench
     dev0 = torch.device("cuda:0")
     free_vram, _ = torch.cuda.mem_get_info(dev0)
     free_ram = max(256 * 1024 * 1024, l0.cpu.free_ram_bytes)

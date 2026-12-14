@@ -9,7 +9,8 @@ from pathlib import Path
 from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
-from pydantic_settings import BaseSettings, PydanticBaseSettingsSource, SettingsConfigDict
+
+DEFAULT_SUITE = "standard"
 
 DTypeName = Literal[
     "fp64",
@@ -221,7 +222,7 @@ class ModelSpec(StrictModel):
 
 
 class StatisticalRigorConfig(StrictModel):
-    """Timing warmup, adaptive CV stopping rule, percentiles, and cold-LLC eviction parameters."""
+    """Timing warmup, adaptive CV stopping rule, and cold-LLC eviction parameters."""
 
     warmup_iters: int = Field(default=20, ge=1)
     min_warmup_ms: float = Field(default=150.0, ge=0.0)
@@ -230,7 +231,6 @@ class StatisticalRigorConfig(StrictModel):
     min_measure_ms: float = Field(default=350.0, ge=10.0)
     adaptive_cv_stop: bool = True
     target_cv_pct: float = Field(default=1.0, gt=0.0, le=25.0)
-    percentiles: tuple[int, ...] = (50, 90, 95, 99)
     flush_llc_cache: bool = True
     min_cold_cache_buffer_mb: int = Field(default=1024, ge=16)
     cold_cache_llc_multiplier: float = Field(default=4.0, ge=1.0)
@@ -263,10 +263,6 @@ class StabilityBenchConfig(StrictModel):
     enabled: bool = True
     burn_duration_seconds: float = Field(default=60.0, ge=1.0)
     max_clock_droop_pct: float = Field(default=3.5, gt=0.0)
-
-
-class L0StageConfig(StrictModel):
-    enabled: bool = True
 
 
 class L1StageConfig(StrictModel):
@@ -348,7 +344,6 @@ class L4StageConfig(StrictModel):
 
 
 class SuiteStagesConfig(StrictModel):
-    l0_probe: L0StageConfig = L0StageConfig()
     l1_micro: L1StageConfig = L1StageConfig()
     l2_opbench: L2StageConfig = L2StageConfig()
     l3_roofline: L3StageConfig = L3StageConfig()
@@ -370,10 +365,8 @@ class WorkloadConfig(StrictModel):
     dtypes: tuple[DTypeName, ...] = ("bf16", "fp8_e4m3", "nvfp4")
     stats: StatisticalRigorConfig = StatisticalRigorConfig()
     seed: int = 20260101
-    deterministic_algorithms: bool = False
     use_liger_kernel: bool = True
     use_torch_compile: bool = False
-    lock_gpu_clocks_mhz: int | None = None
     telemetry_sampling_hz: int = Field(default=20, ge=1, le=200)
     offline_airgapped: bool = True
     vram_budget_fraction: float = Field(default=0.80, gt=0.10, le=0.95)
@@ -381,16 +374,8 @@ class WorkloadConfig(StrictModel):
 
 
 class ExecutionTopologyConfig(StrictModel):
-    """Single-GPU, intra-node DP=N, and multi-node launcher & NUMA/RDMA controls."""
+    """Environment overrides for local distributed workers and collective tools."""
 
-    scale: Literal["auto", "single_gpu", "single_node", "multi_node"] = "auto"
-    launcher: Literal["local", "torchrun", "srun", "mpirun"] = "local"
-    nnodes: int = Field(default=1, ge=1)
-    nproc_per_node: int | Literal["auto"] = "auto"
-    device_ids: tuple[int, ...] | Literal["auto"] = "auto"
-    numa_binding: Literal["auto_gpu_local", "none"] = "auto_gpu_local"
-    ib_hca_list: tuple[str, ...] | None = None
-    ib_gid_index: int | None = None
     inject_comm_env: dict[str, str] = Field(default_factory=dict)
 
 
@@ -418,38 +403,22 @@ class ReferenceCardSpec(StrictModel):
     notes: str = ""
 
 
-class BenchmarkConfig(BaseSettings):
-    """Top-level immutable benchmark configuration (`CliSettingsSource` disabled for Typer)."""
-
-    model_config = SettingsConfigDict(
-        env_prefix="BENCH_",
-        env_nested_delimiter="__",
-        extra="forbid",
-        frozen=True,
-    )
+class BenchmarkConfig(StrictModel):
+    """Resolved benchmark inputs. Only the loader reads configuration sources."""
 
     run_name: str = "auto"
     output_dir: Path = Path("./runs")
-    suite: str = "standard"
+    suite: str = DEFAULT_SUITE
     model_id: str = "qwen3_1_7b"
     reference_card: str | None = None
     workload: WorkloadConfig = WorkloadConfig()
     execution: ExecutionTopologyConfig = ExecutionTopologyConfig()
     stages: SuiteStagesConfig = SuiteStagesConfig()
 
-    @classmethod
-    def settings_customise_sources(
-        cls,
-        settings_cls: type[BaseSettings],
-        init_settings: PydanticBaseSettingsSource,
-        env_settings: PydanticBaseSettingsSource,
-        dotenv_settings: PydanticBaseSettingsSource,
-        file_secret_settings: PydanticBaseSettingsSource,
-    ) -> tuple[PydanticBaseSettingsSource, ...]:
-        # Intentionally exclude CliSettingsSource so Typer owns subcommands and `-o` overrides.
-        # init_settings carries resolved YAML/TOML + CLI `-o` dot-overrides; env_settings applies
-        # BENCH__* environment variables when fields were not explicitly overridden via init.
-        return (init_settings, env_settings)
+    @property
+    def quick_microbench(self) -> bool:
+        """Use shorter CPU and communication probes for quick or short timing runs."""
+        return self.suite == "quick" or self.workload.stats.min_measure_ms <= 150.0
 
     def enforce_offline_env(self) -> dict[str, str]:
         """Apply offline air-gapped environment guards when `workload.offline_airgapped` is True."""
