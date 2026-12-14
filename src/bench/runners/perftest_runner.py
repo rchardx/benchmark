@@ -5,6 +5,7 @@ from __future__ import annotations
 import socket
 import subprocess
 import time
+from typing import TypedDict
 
 from bench.core.models import BackendName
 from bench.runners.plugins import find_external_binary
@@ -62,6 +63,11 @@ def _pick_free_tcp_port() -> int:
         return int(s.getsockname()[1])
 
 
+class LoopbackResult(TypedDict):
+    bw_gbps: float
+    lat_us: float | None
+
+
 def run_perftest_loopback(
     *,
     ib_dev: str | None = None,
@@ -69,7 +75,7 @@ def run_perftest_loopback(
     backend: BackendName = "cuda",
     size_bytes: int = 4 * 1024 * 1024,
     timeout_s: float = 30.0,
-) -> dict[str, float | None] | None:
+) -> LoopbackResult | None:
     """Run local RDMA verbs loopback `ib_write_bw` + `ib_write_lat` if `perftest` and an HCA exist."""
     bw_bin = find_perftest_binary("ib_write_bw")
     lat_bin = find_perftest_binary("ib_write_lat")
@@ -104,7 +110,7 @@ def run_perftest_loopback(
             lat_p50 = lat_res.get("lat_p50_us")
 
     return {
-        "bw_gbps": bw_val.get("bw_gbps"),
+        "bw_gbps": bw_val["bw_gbps"],
         "lat_us": lat_p50,
     }
 
@@ -135,8 +141,7 @@ def _exec_server_client_pair(
             timeout=timeout_s,
             check=False,
         )
-        srv.wait(timeout=5.0)
-        if cli.returncode != 0:
+        if cli.returncode != 0 or srv.wait(timeout=5.0) != 0:
             return None
         return parse_perftest_stdout(cli.stdout) or None
     except (OSError, subprocess.SubprocessError):

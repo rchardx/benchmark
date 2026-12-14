@@ -331,7 +331,8 @@ class CollectivePointRow(ResultModel):
     ranks: int
     algbw_gbps: float
     busbw_gbps: float
-    latency_p50_us: float
+    tool_time_us: float | None = None
+    latency_p50_us: float | None = None
     latency_p95_us: float | None = None
     latency_p99_us: float | None = None
     jitter_p99_over_p50: float | None = None
@@ -397,6 +398,10 @@ class L1MicroResult(ResultModel):
     stability: StabilityResult | None = None
 
 
+DDP_BUCKET_BYTES = 25 * 1024**2
+FSDP_LAYER_BYTES = 96 * 1024**2
+
+
 def estimate_dp_communication(
     *,
     model_spec: ModelSpec,
@@ -405,8 +410,8 @@ def estimate_dp_communication(
     world_size: int,
     grad_accum_steps: int,
     l1: L1MicroResult | None,
-) -> tuple[float, float | None]:
-    """Return bus volume (GB) and isolated time (ms) when every collective was measured."""
+) -> tuple[float, dict[str, float] | None]:
+    """Return bus volume (GB) and isolated ms per collective when all were measured."""
     if world_size <= 1 or parallel_mode == "single_gpu":
         return 0.0, None
     comm_dtype = "bf16" if dtype == "fp8_e4m3" else dtype
@@ -420,7 +425,7 @@ def estimate_dp_communication(
     volume_gb = ring_gb * sum(transfers.values())
     if l1 is None or l1.collectives is None:
         return volume_gb, None
-    isolated_ms = 0.0
+    isolated_ms: dict[str, float] = {}
     for collective, passes in transfers.items():
         busbw = max(
             (
@@ -434,7 +439,7 @@ def estimate_dp_communication(
         )
         if busbw is None:
             return volume_gb, None
-        isolated_ms += ring_gb * passes / busbw * 1e3
+        isolated_ms[collective] = ring_gb * passes / busbw * 1e3
     return volume_gb, isolated_ms
 
 
@@ -482,6 +487,7 @@ class OpBenchRow(ResultModel):
 
 
 class CommOverlapRow(ResultModel):
+    ranks: int | None = None
     label: str
     gemm_shape: str
     collective: str

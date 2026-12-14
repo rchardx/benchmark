@@ -11,6 +11,7 @@ from functools import partial
 from typing import Any, Literal
 
 import torch
+import torch.distributed as dist
 import torch.nn.functional as F
 
 from bench.config.schemas import (
@@ -20,6 +21,8 @@ from bench.config.schemas import (
     StatisticalRigorConfig,
 )
 from bench.core.models import (
+    DDP_BUCKET_BYTES,
+    FSDP_LAYER_BYTES,
     Anomaly,
     CommOverlapRow,
     L0ProbeResult,
@@ -30,6 +33,7 @@ from bench.core.models import (
     measured_ceilings,
 )
 from bench.core.timer import CacheFlusher, RotatingBufferPool, benchmark_callable
+from bench.microbench.network.suite import run_local_ranks
 
 
 def prepare_liger_ops() -> None:
@@ -952,10 +956,11 @@ def measure_stream_overlap(
     comm_fn: Callable[[], Any],
     *,
     device: str | torch.device = "cpu",
+    ranks: int | None = None,
     label: str = "gemm_x_collective",
     gemm_shape: str = "M=8192,K=2048,N=6144",
     collective: str = "all_reduce",
-    msg_size_bytes: int = 26214400,
+    msg_size_bytes: int = DDP_BUCKET_BYTES,
     warmup_iters: int = 5,
     measure_iters: int = 20,
 ) -> CommOverlapRow:
@@ -1001,6 +1006,11 @@ def measure_stream_overlap(
                     float(start_ev.elapsed_time(end_comm)),
                 )
                 samples.append(dt)
+            if ranks is not None:
+                # Each sample is bounded by the slowest rank, as in L1 and L4.
+                times = torch.tensor(samples, device=dev, dtype=torch.float64)
+                dist.all_reduce(times, op=dist.ReduceOp.MAX)
+                samples = times.tolist()
             return TimingSummary.from_samples_ms(samples).p50_ms
 
         gemm_ms = _time_on_streams("gemm")
@@ -1037,11 +1047,12 @@ def measure_stream_overlap(
 
     serial_ms = gemm_ms + comm_ms
     min_solo = max(min(gemm_ms, comm_ms), 1e-9)
-    max_solo = max(max(gemm_ms, comm_ms), 1e-9)
     overlap_eff = max(0.0, min(100.0, ((serial_ms - conc_ms) / min_solo) * 100.0))
-    contention_pct = max(0.0, ((conc_ms - max_solo) / max_solo) * 100.0)
+    # Incomplete overlap already accounts for time up to the serial baseline.
+    contention_pct = max(0.0, conc_ms - serial_ms) / max(comm_ms, 1e-9) * 100.0
 
     return CommOverlapRow(
+        ranks=ranks,
         label=label,
         gemm_shape=gemm_shape,
         collective=collective,
@@ -1055,6 +1066,50 @@ def measure_stream_overlap(
     )
 
 
+def _measure_overlaps(
+    device: torch.device, *, cfg: BenchmarkConfig, model_spec: ModelSpec
+) -> list[CommOverlapRow]:
+    """Measure the configured BF16 payloads on the local rank's device."""
+    world_size = dist.get_world_size()
+    a = model_spec.arch
+    m = 8192
+    x = torch.randn((m, a.hidden_size), device=device, dtype=torch.bfloat16)
+    w = torch.randn((a.intermediate_size, a.hidden_size), device=device, dtype=torch.bfloat16)
+    gemm = partial(F.linear, x, w)
+    results = []
+    for size in cfg.stages.l2_opbench.overlap_msg_sizes_bytes:
+        # The FSDP layer needs both directions. Other sizes probe AllReduce.
+        elems = size // torch.bfloat16.itemsize
+        if size == FSDP_LAYER_BYTES:
+            elems -= elems % world_size
+            buf = torch.zeros(elems, device=device, dtype=torch.bfloat16)
+            shard = torch.zeros(elems // world_size, device=device, dtype=torch.bfloat16)
+            operations = {
+                "all_gather": partial(dist.all_gather_into_tensor, buf, shard),
+                "reduce_scatter": partial(dist.reduce_scatter_tensor, shard, buf),
+            }
+        else:
+            buf = torch.zeros(elems, device=device, dtype=torch.bfloat16)
+            operations = {"all_reduce": partial(dist.all_reduce, buf)}
+
+        for name, operation in operations.items():
+            results.append(
+                measure_stream_overlap(
+                    gemm,
+                    operation,
+                    device=device,
+                    ranks=world_size,
+                    label=f"{name}_{buf.nbytes}B",
+                    gemm_shape=f"M={m},K={a.hidden_size},N={a.intermediate_size}",
+                    collective=name,
+                    msg_size_bytes=buf.nbytes,
+                    warmup_iters=min(5, cfg.workload.stats.warmup_iters),
+                    measure_iters=min(20, cfg.workload.stats.min_measure_iters),
+                )
+            )
+    return results
+
+
 def _benchmark_multi_gpu_overlaps(
     *,
     cfg: BenchmarkConfig,
@@ -1062,65 +1117,22 @@ def _benchmark_multi_gpu_overlaps(
     device: torch.device,
     l0: L0ProbeResult,
 ) -> list[CommOverlapRow]:
-    if not cfg.stages.l2_opbench.run_comm_overlap or len(l0.gpus) < 2:
+    stage = cfg.stages.l2_opbench
+    if not stage.run_comm_overlap or not stage.overlap_msg_sizes_bytes or device.type != "cuda":
         return []
-    if device.type != "cuda" or not torch.cuda.is_available():
+    if not dist.is_available() or not dist.is_nccl_available():
         return []
-
-    a = model_spec.arch
-    m_ov = 8192
-    x_ov = torch.randn((m_ov, a.hidden_size), device=device, dtype=torch.bfloat16)
-    w_ov = torch.randn((a.intermediate_size, a.hidden_size), device=device, dtype=torch.bfloat16)
-    gemm_desc = f"M={m_ov},K={a.hidden_size},N={a.intermediate_size}"
-
-    dist_ready = torch.distributed.is_available() and torch.distributed.is_initialized()
-    world_size = torch.distributed.get_world_size() if dist_ready else torch.cuda.device_count()
+    world_size = min(len(l0.gpus), torch.cuda.device_count())
     if world_size < 2:
         return []
-
-    overlap_specs: list[tuple[str, str, int]] = [
-        ("ddp_bucket_25mib", "all_reduce", 25 * 1024 * 1024),
-        ("fsdp2_layer_96mib", "reduce_scatter", 96 * 1024 * 1024),
-        ("layer_grad_100mib", "all_reduce", 100 * 1024 * 1024),
-    ]
-    # Honor custom configured overlap sizes if non-default lengths are passed
-    cfg_sizes = cfg.stages.l2_opbench.overlap_msg_sizes_bytes
-    if len(cfg_sizes) != 3:
-        overlap_specs = [
-            (f"comm_overlap_{sz // (1024 * 1024)}mib", "all_reduce", int(sz)) for sz in cfg_sizes
-        ]
-
-    results: list[CommOverlapRow] = []
-    gemm_fn = partial(F.linear, x_ov, w_ov)
-    for label, coll_name, msg_bytes in overlap_specs:
-        n_elems = max(world_size, (msg_bytes // 2) // world_size * world_size)
-        buf = torch.randn((n_elems,), device=device, dtype=torch.bfloat16)
-        if dist_ready:
-            if coll_name == "reduce_scatter":
-                out_rs = torch.empty((n_elems // world_size,), device=device, dtype=torch.bfloat16)
-                comm_fn: Callable[[], Any] = partial(
-                    torch.distributed.reduce_scatter_tensor, out_rs, buf
-                )
-            else:
-                comm_fn = partial(torch.distributed.all_reduce, buf)
-        else:
-            peer_dev = torch.device("cuda:1")
-            peer_buf = torch.empty_like(buf, device=peer_dev)
-            comm_fn = partial(peer_buf.copy_, buf, non_blocking=True)
-
-        row = measure_stream_overlap(
-            gemm_fn,
-            comm_fn,
-            device=device,
-            label=label,
-            gemm_shape=gemm_desc,
-            collective=coll_name,
-            msg_size_bytes=msg_bytes,
-            warmup_iters=min(5, cfg.workload.stats.warmup_iters),
-            measure_iters=min(20, cfg.workload.stats.min_measure_iters),
-        )
-        results.append(row)
-    return results
+    measure = partial(_measure_overlaps, cfg=cfg, model_spec=model_spec)
+    if dist.is_initialized():
+        if dist.get_backend() != "nccl" or dist.get_world_size() != world_size:
+            return []
+        return measure(torch.device("cuda", torch.cuda.current_device()))
+    return run_local_ranks(
+        measure, world_size=world_size, backend="nccl", extra_env=cfg.execution.inject_comm_env
+    )
 
 
 def run_l2_opbench(
@@ -1189,19 +1201,19 @@ def run_l2_opbench(
         l1=l1,
         flusher=flusher,
     )
-    overlap_rows = _benchmark_multi_gpu_overlaps(
-        cfg=cfg,
-        model_spec=model_spec,
-        device=device,
-        l0=l0,
-    )
-
     del flusher
     if use_gpu:
         gc.collect()
         if hasattr(torch._C, "_cuda_clearCublasWorkspaces"):
             torch._C._cuda_clearCublasWorkspaces()
         torch.cuda.empty_cache()
+
+    overlap_rows = _benchmark_multi_gpu_overlaps(
+        cfg=cfg,
+        model_spec=model_spec,
+        device=device,
+        l0=l0,
+    )
 
     ops = [*gemm_rows, *attn_rows, *non_matmul_rows]
     stats = cfg.workload.stats

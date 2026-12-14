@@ -41,6 +41,21 @@ Instead of relying on vendor whitepaper FLOPS or black-box end-to-end scripts, `
   sample standard deviation divided by the mean. Check the sample count,
   duration and CV together: exhausting a trial limit is not convergence.
   Cold-cache samples use one operation per eviction, even for short kernels.
+- L1 uses NCCL/RCCL test binaries when they cover all four collectives at
+  every requested size that fits the memory budget. Otherwise PyTorch runs
+  the full sweep. External tools supply `tool_time_us` (`tool_time_ms` in
+  Parquet). PyTorch computes latency percentiles from the slowest rank in
+  each iteration. `execution.inject_comm_env` applies to external collective
+  tools and local L1, L2 and L4 ranks. RDMA measurements are local loopback tests.
+- L2 measures BF16 GEMM overlap using a real process group across local GPUs.
+  The 96 MiB FSDP2 point measures AllGather and ReduceScatter separately.
+  Other sizes measure AllReduce. L3 matches the operation, rank count and
+  payload (25 MiB for DDP, 96 MiB for FSDP2) for BF16 communication.
+  Only time beyond the serial sum counts as contention, expressed as a
+  percentage of isolated communication time. L3 applies overlap and contention
+  only to transfers eligible for overlap. Without a matching L2 point it
+  assumes 85% overlap and 3.5% contention. Without the required L1
+  collective bandwidth it omits that distributed prediction.
 - B is the micro-batch per device, S the sequence length, and GA the number
   of micro-steps per optimizer update. For example, B=2, S=2048 and GA=2
   process 8,192 tokens per GPU per update. If no training preset fits, only

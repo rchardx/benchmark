@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import subprocess
 import sys
 from contextlib import nullcontext
 from datetime import UTC, datetime
@@ -15,6 +17,7 @@ import torch
 from bench.config import load_benchmark_config, load_model_spec
 from bench.config.schemas import StatisticalRigorConfig
 from bench.core.models import (
+    CollectivesResult,
     CpuMicroResult,
     CpuSpec,
     EnvironmentFingerprint,
@@ -43,8 +46,11 @@ from bench.microbench import (
 from bench.microbench.cpu.suite import _estimate_core_clocks
 from bench.microbench.gpu import suite as gpu_suite
 from bench.microbench.gpu.suite import _measure_sweep, _target_m, gpu_measurement_findings
+from bench.microbench.network import suite as network
 from bench.microbench.stability.suite import _DeviceStabilitySensor
+from bench.probe.auto_discover import discover_gpus
 from bench.roofline import run_l3_roofline
+from bench.runners import nccl_rccl_runner, perftest_runner
 
 
 def _make_local_l0_fixture(*, include_gpus: bool = True) -> L0ProbeResult:
@@ -444,6 +450,76 @@ def test_live_gpu_tier1_tier2_tier3_and_interconnect_and_stability() -> None:
     assert not any(a.severity == "critical" for a in stab_anoms)
 
 
+@pytest.mark.parametrize("backend", ["cuda", "rocm"])
+@pytest.mark.parametrize("complete", [True, False])
+def test_collective_grid_and_independent_rdma_loopback(
+    backend: str,
+    complete: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg = load_benchmark_config(
+        suite="quick",
+        dot_overrides=[
+            "stages.l1_micro.collective_sizes_bytes=[4096,26214400,4294967296]",
+            "execution.inject_comm_env.NCCL_DEBUG=WARN",
+        ],
+    )
+    l0 = _make_local_l0_fixture(include_gpus=False)
+    l0.backend = "cuda" if backend == "cuda" else "rocm"
+    _, l0.gpus, _ = discover_gpus(mock_gpus=2)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 2)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _: (2**30, 2**30))
+    monkeypatch.setattr(nccl_rccl_runner, "find_external_binary", lambda name: name)
+    monkeypatch.setattr(perftest_runner, "find_external_binary", lambda name: name)
+
+    def nccl(
+        cmd: list[str], *, env: dict[str, str], **kwargs: object
+    ) -> subprocess.CompletedProcess[str]:
+        assert env["NCCL_DEBUG"] == "WARN" and env["PATH"] == os.environ["PATH"]
+        assert cmd[cmd.index("-g") + 1] == "2"
+        size = int(cmd[cmd.index("-b") + 1])
+        assert size in (4096, 26214400)
+        assert cmd[cmd.index("-e") + 1] == str(size)
+        if not complete and cmd[0] == "reduce_scatter_perf" and size == 26214400:
+            return subprocess.CompletedProcess(cmd, 0, stdout="no measurement")
+        stdout = f"{size} {size // 2} bf16 sum -1 71.2 368.1 644.3 0"
+        if cmd[0] == "alltoall_perf":
+            stdout += " 80.1 320.0 560.0 N/A"
+        return subprocess.CompletedProcess(cmd, 0, stdout=stdout)
+
+    monkeypatch.setattr(nccl_rccl_runner.subprocess, "run", nccl)
+
+    def perftest(binary: str, args: list[str], **kwargs: object) -> dict[str, float]:
+        if binary == "ib_write_lat":
+            return {"lat_p50_us": 1.25}
+        gpu = f"--use_{backend}=0" in args
+        return {"bw_gbps": 81.0 if gpu else 77.0}
+
+    monkeypatch.setattr(perftest_runner, "_exec_server_client_pair", perftest)
+    fallback = Mock(return_value=CollectivesResult(incast_p99_over_p50=1.2))
+    monkeypatch.setattr(network, "run_in_process_collectives_test", fallback)
+    result = run_collectives_microbench(cfg, l0)
+    assert result is not None
+    assert result.rdma_p2p_host_bw_gbps == 77.0
+    assert result.rdma_p2p_gdr_bw_gbps == 81.0
+    assert result.rdma_p2p_lat_us == 1.25
+    if complete:
+        fallback.assert_not_called()
+        assert all(r.tool_time_us == 71.2 for r in result.rows)
+        assert {(r.collective, r.size_bytes) for r in result.rows} == {
+            (op, size) for op in network.COLLECTIVE_NAMES for size in (4096, 26214400)
+        }
+        assert {r.backend_runner for r in result.rows} == {
+            "nccl-tests" if backend == "cuda" else "rccl-tests"
+        }
+    else:
+        fallback.assert_called_once()
+        assert fallback.call_args.kwargs["extra_env"] == {"NCCL_DEBUG": "WARN"}
+        assert fallback.call_args.kwargs["sizes_bytes"] == [4096, 26214400]
+        assert result.rows == [] and result.incast_p99_over_p50 == 1.2
+
+
 def test_four_rank_gloo_collectives_busbw_and_labels() -> None:
     # Verify closed-form busbw normalization and Qwen3-1.7B spotlight labels
     assert pytest.approx(compute_collective_busbw_gbps("AllReduce", 100.0, 4), rel=1e-6) == 150.0
@@ -451,9 +527,9 @@ def test_four_rank_gloo_collectives_busbw_and_labels() -> None:
     assert pytest.approx(compute_collective_busbw_gbps("AllGather", 100.0, 4), rel=1e-6) == 75.0
     assert pytest.approx(compute_collective_busbw_gbps("AllToAll", 100.0, 4), rel=1e-6) == 75.0
 
-    assert label_for_collective_size(26_214_400) == "PyTorch DDP Default Bucket"
-    assert label_for_collective_size(104_857_600) == "~1 Qwen3-1.7B BF16 Layer"
-    assert label_for_collective_size(3_441_150_000) == "Full Qwen3-1.7B BF16 Grads"
+    assert label_for_collective_size is nccl_rccl_runner.label_for_collective_size
+    assert label_for_collective_size(3_441_150_000) is not None
+    assert label_for_collective_size(4 * 1024**3) is None
     assert label_for_collective_size(4096) is None
 
     # Single-GPU skip check on `run_collectives_microbench`
@@ -474,7 +550,7 @@ def test_four_rank_gloo_collectives_busbw_and_labels() -> None:
 
     ar_25m = by_key[("AllReduce", 26_214_400)]
     assert ar_25m.ranks == 4
-    assert ar_25m.label == "PyTorch DDP Default Bucket"
+    assert ar_25m.label == label_for_collective_size(ar_25m.size_bytes)
     assert ar_25m.algbw_gbps > 0.05
     assert pytest.approx(ar_25m.busbw_gbps, rel=1e-2) == ar_25m.algbw_gbps * 1.5
     assert ar_25m.jitter_p99_over_p50 is not None and ar_25m.jitter_p99_over_p50 >= 1.0

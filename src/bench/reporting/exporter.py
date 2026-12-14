@@ -245,7 +245,12 @@ def _write_metrics_parquet(bundle: BenchmarkRunBundle, path: Path) -> None:
                         "category": "collective",
                         "name": f"{cr.collective}_{cr.size_bytes}",
                         "dtype": "bf16",
-                        "p50_ms": float(cr.latency_p50_us) / 1000.0,
+                        "tool_time_ms": cr.tool_time_us / 1000
+                        if cr.tool_time_us is not None
+                        else None,
+                        "p50_ms": cr.latency_p50_us / 1000
+                        if cr.latency_p50_us is not None
+                        else None,
                         "p99_ms": float(cr.latency_p99_us) / 1000.0
                         if cr.latency_p99_us is not None
                         else None,
@@ -363,6 +368,7 @@ def _write_metrics_parquet(bundle: BenchmarkRunBundle, path: Path) -> None:
             ("category", pa.string()),
             ("name", pa.string()),
             ("dtype", pa.string()),
+            ("tool_time_ms", pa.float64()),
             ("p50_ms", pa.float64()),
             ("p99_ms", pa.float64()),
             ("throughput", pa.float64()),
