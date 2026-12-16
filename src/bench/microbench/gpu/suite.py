@@ -60,11 +60,8 @@ class _GpuEnergyTracker:
                 import amdsmi
 
                 self._amd_err_cls = getattr(amdsmi, "AmdSmiException", RuntimeError)
-                amdsmi.amdsmi_init()
-                handles = amdsmi.amdsmi_get_processor_handles()
-                if device_index < len(handles):
-                    self._amdsmi = amdsmi
-                    self._amdsmi_handle = handles[device_index]
+                self._amdsmi = amdsmi
+                self._amdsmi_handle = torch.cuda._get_amdsmi_handler(device_index)
             except (*_GPU_SUITE_ERRS, self._amd_err_cls):
                 self._amdsmi_handle = None
 
@@ -205,7 +202,10 @@ def gpu_measurement_findings(gpu: GpuMicroResult, stats: StatisticalRigorConfig)
     for dtype, sweep in gpu.mamf_sweeps.items():
         # Compare like shapes, without requiring vendor telemetry. A clock
         # snapshot is context for a drop, not a test of what caused it.
-        reliable = [p for p in sweep.samples if p.timing.meets_requirements(stats)]
+        reliable = sorted(
+            (p for p in sweep.samples if p.timing.meets_requirements(stats)),
+            key=lambda p: p.shape[0],
+        )
         for small, large in combinations(reliable, 2):
             if small.shape[0] >= large.shape[0] or large.tflops > 0.8 * small.tflops:
                 continue

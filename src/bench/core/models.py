@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from collections import defaultdict
+from bisect import bisect_right
+from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Sequence
 from enum import IntEnum
-from statistics import median
+from itertools import accumulate
 from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 import numpy as np
@@ -254,13 +255,19 @@ class TelemetrySample(ResultModel):
     cpu_util_pct: float | None = None
 
 
-def stage_cpu_usage(samples: Iterable[TelemetrySample]) -> dict[str, tuple[int, float]]:
-    """Return the tick count and median host usage, counting each tick once."""
-    usage: dict[str, list[float]] = defaultdict(list)
-    for sample in samples:
-        if sample.device_index in (-1, 0) and sample.cpu_util_pct is not None:
-            usage[sample.stage].append(sample.cpu_util_pct)
-    return {stage: (len(values), median(values)) for stage, values in usage.items()}
+class HostCpuUsage(ResultModel):
+    ticks: int
+    median_pct: float
+
+    @classmethod
+    def from_counts(cls, counts: Counter[float]) -> HostCpuUsage:
+        """Select the middle two ranks without expanding the per-stage histogram."""
+        values = sorted(counts)
+        cumulative = list(accumulate(counts[v] for v in values))
+        ticks = cumulative[-1]
+        lo = values[bisect_right(cumulative, (ticks - 1) // 2)]
+        hi = values[bisect_right(cumulative, ticks // 2)]
+        return cls(ticks=ticks, median_pct=(lo + hi) / 2)
 
 
 class L0ProbeResult(ResultModel):
@@ -939,5 +946,6 @@ class BenchmarkRunBundle(ResultModel):
     l3: L3RooflineResult | None = None
     l4: L4LLMResult | None = None
     telemetry: list[TelemetrySample] = Field(default_factory=list)
+    stage_cpu_usage: dict[str, HostCpuUsage] = Field(default_factory=dict)
     anomalies: list[Anomaly] = Field(default_factory=list)
     digest: AgentDigest

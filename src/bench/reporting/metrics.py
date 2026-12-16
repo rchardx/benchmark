@@ -5,12 +5,11 @@ from __future__ import annotations
 from bench.core.models import (
     CollectivePointRow,
     CpuSpec,
+    HostCpuUsage,
     L1MicroResult,
     OpBenchRow,
-    TelemetrySample,
     TimingSummary,
     TrainRow,
-    stage_cpu_usage,
 )
 
 
@@ -25,11 +24,8 @@ def cpu_triad_gbps(l1: L1MicroResult | None) -> float | None:
     return l1.cpu.stream_triad_gbps or None
 
 
-def host_cpu_usage(samples: list[TelemetrySample]) -> str:
-    return (
-        " · ".join(f"{stage} {pct:.1f}%" for stage, (_, pct) in stage_cpu_usage(samples).items())
-        or "n/a"
-    )
+def host_cpu_usage(usage: dict[str, HostCpuUsage]) -> str:
+    return " · ".join(f"{stage} {cpu.median_pct:.1f}%" for stage, cpu in usage.items()) or "n/a"
 
 
 def cpu_peak_label(cpu: CpuSpec) -> str:

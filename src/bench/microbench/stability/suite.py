@@ -44,11 +44,8 @@ class _DeviceStabilitySensor:
                 import amdsmi
 
                 self._amd_err = getattr(amdsmi, "AmdSmiException", RuntimeError)
-                amdsmi.amdsmi_init()
-                handles = amdsmi.amdsmi_get_processor_handles()
-                if device_index < len(handles):
-                    self._amdsmi = amdsmi
-                    self._amd_h = handles[device_index]
+                self._amdsmi = amdsmi
+                self._amd_h = torch.cuda._get_amdsmi_handler(device_index)
             except (*_STAB_ERRS, self._amd_err):
                 self._amd_h = None
 

@@ -223,26 +223,32 @@ def test_cuda_visibility_follows_runtime_not_nvml(available: bool, count: int) -
     nvml.nvmlDeviceGetHandleByUUID.assert_called_once_with(f"GPU-{uuid}")
 
 
-def test_rocm_visibility_uses_runtime_device_and_management_handle() -> None:
+def test_rocm_discovery_and_telemetry_follow_visible_hip_order() -> None:
     props = SimpleNamespace(
         name="AMD Instinct MI250", gcnArchName="gfx90a:xnack-", multi_processor_count=104
     )
     smi = MagicMock()
-    smi.amdsmi_get_processor_handles.return_value = ["hidden", "visible"]
-    smi.amdsmi_get_gpu_device_uuid.return_value = "visible-uuid"
+    smi.amdsmi_get_processor_handles.return_value = ["a", "hidden", "b"]
+    smi.amdsmi_get_gpu_device_uuid.side_effect = lambda h: f"uuid-{h}"
+    power = {"a": 250, "hidden": 450, "b": 350}
+    smi.amdsmi_get_power_info.side_effect = lambda h: {"average_socket_power": power[h]}
+    sampler = TelemetrySampler(backend="rocm")
     with (
         patch.dict("sys.modules", amdsmi=smi),
         patch.object(torch.version, "hip", "6.4", create=True),
         patch.object(torch.cuda, "is_available", return_value=True),
-        patch.object(torch.cuda, "device_count", return_value=1),
+        patch.object(torch.cuda, "device_count", return_value=2),
         patch.object(torch.cuda, "get_device_properties", return_value=props),
         patch.object(torch.cuda, "mem_get_info", return_value=(0, 64 * 1024**3)),
-        patch.object(torch.cuda, "_get_amdsmi_handler", return_value="visible", create=True),
+        patch.object(torch.cuda, "_get_amdsmi_handler", lambda i: ("b", "a")[i], create=True),
+        patch.object(sampler._stop_event, "is_set", side_effect=[False, True]),
+        patch.object(sampler._stop_event, "wait"),
     ):
         backend, gpus, _ = discover_gpus()
-    (gpu,) = gpus
-    assert (backend, gpu.arch_code, gpu.vram_free_bytes) == ("rocm", "gfx90a", 0)
-    smi.amdsmi_get_gpu_device_uuid.assert_called_once_with("visible")
+        sampler._run_loop()
+    assert (backend, gpus[0].arch_code, gpus[0].vram_free_bytes) == ("rocm", "gfx90a", 0)
+    assert [(g.index, g.uuid) for g in gpus] == [(0, "uuid-b"), (1, "uuid-a")]
+    assert [(s.device_index, s.power_watts) for s in sampler.samples] == [(0, 350), (1, 250)]
 
 
 def test_cpu_only_resolution_disables_gpu_stages() -> None:

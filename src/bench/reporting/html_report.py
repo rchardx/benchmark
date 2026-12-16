@@ -994,7 +994,7 @@ def _fingerprint_table(bundle: BenchmarkRunBundle) -> str:
             "CPU policy",
             f"governor {fp.cpu_governor or 'n/a'} · numa_balancing {fp.numa_balancing if fp.numa_balancing is not None else 'n/a'} · THP {fp.thp_enabled or 'n/a'}",
         ],
-        ["Median host CPU usage by stage", host_cpu_usage(bundle.telemetry)],
+        ["Median host CPU usage by stage", host_cpu_usage(bundle.stage_cpu_usage)],
         [
             "GPU driver and runtime",
             f"driver {fp.gpu_driver_version or 'n/a'} · toolkit {fp.runtime_toolkit_version or 'n/a'} · fabric {fp.p2p_fabric_type or 'n/a'}",

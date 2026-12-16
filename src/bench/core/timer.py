@@ -298,10 +298,12 @@ def _bench_gpu_events(
             if flusher is not None and cfg.max_cold_gpu_iters is not None:
                 limit = max(limit, cfg.max_cold_gpu_iters)
             while len(samples_ms) < limit:
-                if len(samples_ms) >= cfg.max_measure_iters:
-                    # Keep synchronization overhead bounded on microsecond kernels.
-                    batch_size = 128
-                n_now = min(batch_size, limit - len(samples_ms))
+                # Check duration at the ordinary cap before entering extended batches.
+                remaining = cfg.max_measure_iters - len(samples_ms)
+                if remaining > 0:
+                    n_now = min(batch_size, remaining)
+                else:
+                    n_now = min(128, limit - len(samples_ms))
                 while len(events) < n_now:
                     events.append(
                         (torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True))

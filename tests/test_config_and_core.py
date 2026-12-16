@@ -367,7 +367,9 @@ def test_cold_samples_exclude_eviction_and_never_batch(
 def test_cold_trial_distribution_includes_every_measured_call(
     event_timer: EventTimer, timing_budget: StatisticalRigorConfig, repeat_noisy: bool
 ) -> None:
-    stats = timing_budget.model_copy(update={"repeat_noisy_cold_gpu": repeat_noisy})
+    stats = timing_budget.model_copy(
+        update={"repeat_noisy_cold_gpu": repeat_noisy, "max_cold_gpu_iters": 128}
+    )
     warmup = [500.0] * stats.warmup_iters
     first = [20.0] + [4.0] * (stats.max_measure_iters - 1)
     second = [5.0] * stats.min_measure_iters if repeat_noisy else []

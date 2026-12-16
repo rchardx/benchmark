@@ -207,7 +207,7 @@ def generate_markdown_report(bundle: BenchmarkRunBundle) -> str:
         f"| Host and OS | `{fp.hostname}` · `{fp.os_release}` · kernel `{fp.kernel_version}` |",
         f"| BIOS and NUMA | BIOS `{fp.bios_vendor or 'n/a'} {fp.bios_version or ''}` · NPS `{fp.nps_mode or 'n/a'}` · NUMA nodes `{cpu.numa_nodes}` · ACS bridges `{len(fp.pcie_acs_enabled_bridges)}` |",
         f"| CPU Policy | governor `{fp.cpu_governor or 'n/a'}` · `numa_balancing={fp.numa_balancing if fp.numa_balancing is not None else 'n/a'}` · THP `{fp.thp_enabled or 'n/a'}` |",
-        f"| Median host CPU usage by stage | {host_cpu_usage(bundle.telemetry)} |",
+        f"| Median host CPU usage by stage | {host_cpu_usage(bundle.stage_cpu_usage)} |",
         f"| GPU Driver and Runtime | driver `{fp.gpu_driver_version or 'n/a'}` · toolkit `{fp.runtime_toolkit_version or 'n/a'}` · fabric `{fp.p2p_fabric_type or 'n/a'}` |",
         f"| Python and Libraries | Python `{fp.python_version}` · PyTorch `{fp.torch_version or 'n/a'}` · Triton `{fp.triton_version or 'n/a'}` · Liger `{fp.liger_version or 'n/a'}` · TorchAO `{fp.torchao_version or 'n/a'}` |",
     ]

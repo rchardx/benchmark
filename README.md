@@ -71,7 +71,8 @@ Instead of relying on vendor whitepaper FLOPS or black-box end-to-end scripts, `
   absolute difference between trial medians divided by their midpoint.
 - GPU runs warn about possible host contention when median CPU usage
   reaches 80% over at least ten telemetry ticks during L2 or L4.
-  CPU usage includes the benchmark itself.
+  CPU usage includes the benchmark itself. Stage medians include all ticks,
+  even after the raw telemetry trace reaches its 200,000-record limit.
 - L1 uses NCCL/RCCL test binaries when they cover all four collectives at
   every requested size that fits the memory budget. Otherwise PyTorch runs
   the full sweep. External tools supply `tool_time_us` (`tool_time_ms` in

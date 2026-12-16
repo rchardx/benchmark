@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import threading
 import time
+from collections import Counter, defaultdict
 from collections.abc import Callable
 from types import TracebackType
 from typing import Any, Self
 
 import psutil
 
-from bench.core.models import BackendName, TelemetrySample
+from bench.core.models import BackendName, HostCpuUsage, TelemetrySample
 
 
 def nvml_handle(pynvml: Any, device_index: int) -> Any:
@@ -49,6 +50,7 @@ class TelemetrySampler:
         self._stage = "idle"
         self._lock = threading.Lock()
         self._samples: list[TelemetrySample] = []
+        self._cpu_counts: dict[str, Counter[float]] = defaultdict(Counter)
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._t0 = 0.0
@@ -126,10 +128,20 @@ class TelemetrySampler:
         ]
         return (sum(vals) / len(vals)) if vals else None
 
+    @property
+    def stage_cpu_usage(self) -> dict[str, HostCpuUsage]:
+        with self._lock:
+            return {s: HostCpuUsage.from_counts(c) for s, c in self._cpu_counts.items()}
+
     def _append_batch(self, batch: list[TelemetrySample]) -> None:
         if not batch:
             return
         with self._lock:
+            # psutil reports tenths of a percent once per tick, shared by all GPUs.
+            # Keep the full-run histogram even after the raw trace fills up.
+            tick = batch[0]
+            if tick.cpu_util_pct is not None:
+                self._cpu_counts[tick.stage][tick.cpu_util_pct] += 1
             remaining = self.max_samples - len(self._samples)
             if remaining > 0:
                 self._samples.extend(batch[:remaining])
@@ -172,12 +184,14 @@ class TelemetrySampler:
         if not nvml_handles and self._backend in (None, "rocm"):
             try:
                 import amdsmi
+                import torch
 
                 amd_exc = getattr(amdsmi, "AmdSmiException", None)
                 if isinstance(amd_exc, type) and issubclass(amd_exc, BaseException):
                     amdsmi_errs = (amd_exc, *amdsmi_errs)
-                amdsmi.amdsmi_init()
-                amdsmi_handles = list(amdsmi.amdsmi_get_processor_handles())
+                amdsmi_handles = [
+                    torch.cuda._get_amdsmi_handler(i) for i in range(torch.cuda.device_count())
+                ]
                 amdsmi_mod = amdsmi
             except amdsmi_errs:
                 amdsmi_handles = []

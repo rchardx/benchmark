@@ -260,15 +260,21 @@ def test_qwen_closed_loop(
     assert torch.cuda.memory_allocated() - allocated < 256 * 1024**2
 
     # Run L4 Qwen3-1.7B training + prefill/decode inference on live GPU
-    l4_res, _ = run_l4_llmbench(cfg, qwen_spec, l0, l1)
+    l4_res, l4_anoms = run_l4_llmbench(cfg, qwen_spec, l0, l1)
     assert len(l4_res.train_rows) >= 1
     bf16_train = next(r for r in l4_res.train_rows if r.dtype == "bf16")
     assert bf16_train.liger_enabled is True
     assert bf16_train.phases and min(bf16_train.phases.model_dump().values()) > 0
     assert bf16_train.adamw_impl == "single"
     if "fp8_e4m3" in cfg.workload.dtypes:
-        fp8 = next(r for r in l4_res.train_rows if r.dtype == "fp8_e4m3")
-        assert fp8.fp8_linear_compiled
+        fp8 = [r for r in l4_res.train_rows if r.dtype == "fp8_e4m3"]
+        if fp8:
+            assert all(r.fp8_linear_compiled for r in fp8)
+        else:
+            assert any(
+                a.code == "L4_TRAIN_VRAM_BUDGET_SKIPPED" and a.target == "l4_llm.train.fp8_e4m3"
+                for a in l4_anoms
+            )
     assert bf16_train.peak_allocated_bytes is not None and bf16_train.peak_allocated_bytes > 0
     assert bf16_train.tokens_per_joule is None and bf16_train.mean_power_watts is None
     # The 256-token smoke step includes a full optimizer update. Check its

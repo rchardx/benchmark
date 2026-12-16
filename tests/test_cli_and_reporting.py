@@ -164,27 +164,25 @@ def _mock_dp8(
 
     class _FakeSampler(TelemetrySampler):
         def start(self) -> None:
-            self.stages: list[str] = []
+            pass
 
         def set_stage(self, stage: str) -> None:
-            self.stages.append(stage)
-
-        @property
-        def samples(self) -> list[TelemetrySample]:
-            return [
-                TelemetrySample(
-                    timestamp_s=0.1 * i,
-                    device_index=0,
-                    stage=stage,
-                    sm_clock_mhz=1980.0 - i,
-                    power_watts=1042.0,
-                    temp_c=61.0 + 0.2 * i,
-                    mem_temp_c=65.0 + 0.2 * i,
-                    util_pct=96.0,
-                    cpu_util_pct=18.0,
-                )
-                for i, stage in enumerate(self.stages)
-            ]
+            i = len(self.samples)
+            self._append_batch(
+                [
+                    TelemetrySample(
+                        timestamp_s=0.1 * i,
+                        device_index=0,
+                        stage=stage,
+                        sm_clock_mhz=1980.0 - i,
+                        power_watts=1042.0,
+                        temp_c=61.0 + 0.2 * i,
+                        mem_temp_c=65.0 + 0.2 * i,
+                        util_pct=96.0,
+                        cpu_util_pct=18.0,
+                    )
+                ]
+            )
 
     def _cpu(_cfg: BenchmarkConfig, _l0: L0ProbeResult) -> CpuMicroResult:
         return CpuMicroResult(
@@ -564,17 +562,24 @@ def _mock_dp8(
 
 
 def test_host_load_warning_counts_ticks_once_and_excludes_cpu_stages() -> None:
-    samples = [
-        TelemetrySample(timestamp_s=t, device_index=i, stage=stage, cpu_util_pct=usage)
-        for stage, usage, count in (
-            ("L1_micro", 98, 10),
-            ("L2_opbench", 97, 9),
-            ("L4_llmbench", 80, 10),
-        )
-        for t in range(count)
-        for i in range(8)
-    ]
-    (finding,) = orchestrator._host_load_findings(samples)
+    sampler = TelemetrySampler(max_samples=80)
+    for stage, readings in (
+        ("L1_micro", [98] * 10),
+        ("L2_opbench", [97] * 9),
+        ("L4_llmbench", [70, 90] * 5),
+    ):
+        for t, usage in enumerate(readings):
+            sampler._append_batch(
+                [
+                    TelemetrySample(timestamp_s=t, device_index=i, stage=stage, cpu_util_pct=usage)
+                    for i in range(8)
+                ]
+            )
+    assert len(sampler.samples) == 80
+    assert {s.stage for s in sampler.samples} == {"L1_micro"}
+    cpu = sampler.stage_cpu_usage
+    assert cpu["L2_opbench"].ticks == 9 and cpu["L2_opbench"].median_pct == 97
+    (finding,) = orchestrator._host_load_findings(cpu)
     assert finding.code == "HIGH_HOST_CPU_USAGE" and finding.target == "L4_llmbench"
     assert "80.0% over 10 ticks" in finding.detail
 

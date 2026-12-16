@@ -169,22 +169,31 @@ def test_gemm_telemetry_brackets_hot_timing_and_stays_with_shape(
     assert efficiency == {"bf16": 4.8}
 
 
-def test_amd_clock_is_mhz_not_frequency_index(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(("index", "watts"), [(0, 350), (1, 250)])
+def test_rocm_sensors_use_visible_hip_order_and_mhz(
+    monkeypatch: pytest.MonkeyPatch, index: int, watts: int
+) -> None:
     amd = Mock()
-    amd.amdsmi_get_processor_handles.return_value = [object()]
+    amd.amdsmi_get_processor_handles.return_value = ["a", "hidden", "b"]
     amd.amdsmi_get_clk_freq.return_value = {"current": 2}
+    amd.amdsmi_get_temp_metric.return_value = 60
+    power = {"a": 250, "hidden": 450, "b": 350}
+    amd.amdsmi_get_power_info.side_effect = lambda h: {"average_socket_power": power[h]}
+    monkeypatch.setitem(sys.modules, "amdsmi", amd)
+    monkeypatch.setattr(torch.version, "hip", "6.4")
+    monkeypatch.setattr(torch.cuda, "_get_amdsmi_handler", lambda i: ("b", "a")[i], raising=False)
+    energy = gpu_suite._GpuEnergyTracker(index)
+    sensor = _DeviceStabilitySensor(index)
+    assert energy.read_power_watts() == watts
+    for clk, expected in [(2300, 2300), (0, None), ("N/A", None), (0xFFFFFFFF, None)]:
+        amd.amdsmi_get_clock_info.return_value = {"clk": clk}
+        assert energy.read_sm_clock_mhz() == expected
+        assert sensor.sample()[:2] == (expected, watts)
+    amd.amdsmi_get_power_info.side_effect = None
     amd.amdsmi_get_power_info.return_value = {
         "average_socket_power": "N/A",
         "current_socket_power": 350,
     }
-    monkeypatch.setitem(sys.modules, "amdsmi", amd)
-    monkeypatch.setattr(torch.version, "hip", "6.4")
-    energy = gpu_suite._GpuEnergyTracker(0)
-    sensor = _DeviceStabilitySensor(0)
-    for clk, expected in [(2300, 2300), (0, None), ("N/A", None), (0xFFFFFFFF, None)]:
-        amd.amdsmi_get_clock_info.return_value = {"clk": clk}
-        assert energy.read_sm_clock_mhz() == expected
-        assert sensor.sample()[0] == expected
     assert energy.read_power_watts() == 350
     amd.amdsmi_get_power_info.return_value = {"average_socket_power": 0xFFFFFFFF}
     assert energy.read_power_watts() is None
@@ -323,7 +332,8 @@ def test_gemm_shape_drop_requires_reliable_comparable_shapes(
     small.sm_clock_mhz = rectangle.sm_clock_mhz = 2000
     large.sm_clock_mhz = clock
     sweep = GemmSweep(
-        samples=[small, rectangle, large],
+        # Square controls follow the fixed-weight sweep, regardless of M.
+        samples=[small, rectangle, large] if fixed else [rectangle, large, small],
         fixed_nk=nk if fixed else None,
         stop_reason="memory_limit",
     )
