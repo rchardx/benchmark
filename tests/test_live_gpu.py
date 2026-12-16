@@ -24,9 +24,12 @@ from bench.config.schemas import (
     WorkloadConfig,
 )
 from bench.core.models import (
+    Anomaly,
     CpuMicroResult,
     L0ProbeResult,
     L1MicroResult,
+    L2OpResult,
+    L4LLMResult,
 )
 from bench.kernels import (
     run_tier3_gpu_probes,
@@ -50,8 +53,13 @@ from bench.roofline import run_l3_roofline
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="A GPU is required")
 
 
+type StageInputs = tuple[BenchmarkConfig, ModelSpec, L0ProbeResult, L1MicroResult]
+type L2Measurements = tuple[L2OpResult, list[Anomaly]]
+type L4Measurements = tuple[L4LLMResult, list[Anomaly]]
+
+
 @pytest.fixture(scope="module")
-def gpu_measurements(gpu_toolchain: None) -> tuple[BenchmarkConfig, L0ProbeResult, L1MicroResult]:
+def gpu_measurements(gpu_toolchain: None) -> StageInputs:
     """Use one visible GPU and carry its measured ceilings into the operator and Qwen tests."""
     cfg = load_benchmark_config(
         suite="quick",
@@ -63,11 +71,12 @@ def gpu_measurements(gpu_toolchain: None) -> tuple[BenchmarkConfig, L0ProbeResul
         ),
     )
 
-    l0, cfg, _ = probe_and_resolve(cfg, load_model_spec(cfg.model_id))
+    spec = load_model_spec(cfg.model_id)
+    l0, cfg, _ = probe_and_resolve(cfg, spec)
     l0.gpus = l0.gpus[:1]
     gpu = run_gpu_microbench(cfg, l0)
     assert gpu is not None
-    return cfg, l0, L1MicroResult(cpu=CpuMicroResult(), gpu=gpu)
+    return cfg, spec, l0, L1MicroResult(cpu=CpuMicroResult(), gpu=gpu)
 
 
 @pytest.mark.usefixtures("gpu_toolchain")
@@ -91,10 +100,8 @@ def test_gpu_clocks_and_cache_hierarchy() -> None:
         assert triton_clk is not None and triton_clk > 300.0
 
 
-def test_gpu_compute_and_bandwidth_ceilings(
-    gpu_measurements: tuple[BenchmarkConfig, L0ProbeResult, L1MicroResult],
-) -> None:
-    _, _, l1 = gpu_measurements
+def test_gpu_compute_and_bandwidth_ceilings(gpu_measurements: StageInputs) -> None:
+    _, _, _, l1 = gpu_measurements
     gpu_res = l1.gpu
     assert gpu_res is not None
     assert gpu_res.hbm_triad_gbps > 50.0
@@ -110,10 +117,8 @@ def test_gpu_compute_and_bandwidth_ceilings(
     assert len(gpu_res.per_gpu) >= 1
 
 
-def test_transfer_and_stability(
-    gpu_measurements: tuple[BenchmarkConfig, L0ProbeResult, L1MicroResult],
-) -> None:
-    cfg, l0, _ = gpu_measurements
+def test_transfer_and_stability(gpu_measurements: StageInputs) -> None:
+    cfg, _, l0, _ = gpu_measurements
     ic_res = run_interconnect_microbench(cfg, l0)
     assert ic_res is not None
     assert ic_res.host_to_device_pinned_gbps > 2.0
@@ -153,14 +158,12 @@ def test_overlap_efficiency_is_bounded() -> None:
     assert 0.0 <= ov_gpu.overlap_efficiency_pct <= 100.0
 
 
-def test_qwen_closed_loop(
-    gpu_measurements: tuple[BenchmarkConfig, L0ProbeResult, L1MicroResult], tiny_qwen: ModelSpec
-) -> None:
-    baseline, l0, l1 = gpu_measurements
-    qwen_spec = load_model_spec(baseline.model_id)
-    assert qwen_spec.total_params == 1_720_574_976
-
+@pytest.fixture(scope="module")
+def qwen_inputs(gpu_measurements: StageInputs) -> StageInputs:
+    baseline, spec, l0, l1 = gpu_measurements
+    assert spec.total_params == 1_720_574_976
     cfg = BenchmarkConfig(
+        model_id=spec.model_id,
         workload=WorkloadConfig(
             dtypes=baseline.workload.dtypes,
             stats=StatisticalRigorConfig(
@@ -200,11 +203,31 @@ def test_qwen_closed_loop(
         ),
     )
 
+    return cfg, spec, l0, l1
+
+
+@pytest.fixture(scope="module")
+def qwen_l2(qwen_inputs: StageInputs) -> L2Measurements:
     allocated = torch.cuda.memory_allocated()
-    l2_res, l2_anoms = run_l2_opbench(cfg, qwen_spec, l0, l1)
+    measurements = run_l2_opbench(*qwen_inputs)
+    # Even when pytest retains backend-discovery logs, L2 must release its buffers before L4.
+    assert torch.cuda.memory_allocated() - allocated < 256 * 1024**2
     assert os.environ.get("HF_HUB_OFFLINE") == "1"
     assert os.environ.get("TRANSFORMERS_OFFLINE") == "1"
-    op_names = {r.op_name for r in l2_res.ops}
+    return measurements
+
+
+@pytest.fixture(scope="module")
+def qwen_l4(qwen_inputs: StageInputs) -> L4Measurements:
+    return run_l4_llmbench(*qwen_inputs)
+
+
+def test_qwen_l2_operators_and_nvfp4_ridge(
+    qwen_inputs: StageInputs, qwen_l2: L2Measurements
+) -> None:
+    _, spec, _, l1 = qwen_inputs
+    l2, anomalies = qwen_l2
+    op_names = {r.op_name for r in l2.ops}
     assert {
         "qkv_proj",
         "attn_out",
@@ -219,109 +242,107 @@ def test_qwen_closed_loop(
         "fused_linear_cross_entropy",
         "adamw_step",
     }.issubset(op_names)
+    if any(r.dtype == "nvfp4" for r in l2.ops):
+        assert l1.gpu is not None
+        ridge = 1000 * l1.gpu.mamf_tflops.get("nvfp4", 0.0) / l1.gpu.hbm_triad_gbps
+        # At large M, each extra row reads packed inputs + scales and writes BF16 outputs.
+        k, n = spec.training_gemms["attn_out"]
+        max_intensity = 2 * k * n / ((0.5 + 1 / 16) * k + 2 * n)
+        bound = any(a.code == "NVFP4_EPILOGUE_BOUND" for a in anomalies)
+        assert bound == (ridge > max_intensity)
+
+
+def test_qwen_training_step_and_mfu(qwen_inputs: StageInputs, qwen_l4: L4Measurements) -> None:
+    cfg, spec, _, l1 = qwen_inputs
+    l4, _ = qwen_l4
+    (row,) = (r for r in l4.train_rows if r.dtype == "bf16")
+    assert row.liger_enabled and row.adamw_impl == "single"
+    assert row.phases is not None
+    assert min(row.phases.forward_ms, row.phases.backward_ms, row.phases.optimizer_ms) > 0
+    assert row.peak_allocated_bytes is not None and row.peak_allocated_bytes > 0
+    assert row.tokens_per_joule is None and row.mean_power_watts is None
+
+    # The measured step includes every micro-batch and one optimizer update.
+    (point,) = cfg.stages.l4_llm.train_points
+    tokens = point.micro_batch_size * point.seq_len * point.grad_accum_steps
+    assert row.timing.p50_ms > 0
+    rate = tokens * 1000 / row.timing.p50_ms
+    tflops = rate * spec.train_flops_per_token(point.seq_len) / 1e12
+    assert row.tokens_per_sec_per_gpu == pytest.approx(rate)
+    assert row.achieved_tflops_per_gpu == pytest.approx(tflops)
     assert l1.gpu is not None
-    if any(r.dtype == "nvfp4" for r in l2_res.ops):
-        emp_fp4 = l1.gpu.mamf_tflops.get("nvfp4", 0.0)
-        emp_bw = l1.gpu.hbm_triad_gbps
-        actual_fp4_ridge = (emp_fp4 * 1000.0) / max(emp_bw, 1.0)
-        if actual_fp4_ridge < 1598.4:
-            # e.g. RTX 5080 (~890 FLOP/B < 1598.4 FLOP/B): must NOT false-trigger B300 epilogue bound
-            assert not any(a.code == "NVFP4_EPILOGUE_BOUND" for a in l2_anoms)
-        else:
-            assert any(a.code == "NVFP4_EPILOGUE_BOUND" for a in l2_anoms)
+    assert row.empirical_mfu_pct == pytest.approx(100 * tflops / l1.gpu.mamf_tflops["bf16"])
 
-        # Also verify a high-ridge B300-class NVFP4 ceiling (>1598.4 FLOP/B) DOES emit the anomaly
-        b300_like_l1 = l1.model_copy(
-            update={
-                "gpu": l1.gpu.model_copy(
-                    update={
-                        "mamf_tflops": {**l1.gpu.mamf_tflops, "nvfp4": 10260.0},
-                        "hbm_triad_gbps": 6000.0,
-                    }
-                )
-            }
+
+def test_qwen_fp8_training_compiles_or_exceeds_vram(
+    qwen_inputs: StageInputs, qwen_l4: L4Measurements
+) -> None:
+    cfg, _, _, _ = qwen_inputs
+    if "fp8_e4m3" not in cfg.workload.dtypes:
+        pytest.skip("FP8 training is not supported on this GPU")
+    l4, anomalies = qwen_l4
+    fp8 = [r for r in l4.train_rows if r.dtype == "fp8_e4m3"]
+    if fp8:
+        assert all(r.fp8_linear_compiled for r in fp8)
+    else:
+        assert any(
+            a.code == "L4_TRAIN_VRAM_BUDGET_SKIPPED" and a.target == "l4_llm.train.fp8_e4m3"
+            for a in anomalies
         )
-        nvfp4_only_cfg = cfg.model_copy(
-            update={
-                "workload": cfg.workload.model_copy(update={"dtypes": ("nvfp4",)}),
-                "stages": cfg.stages.model_copy(
-                    update={
-                        "l2_opbench": L2StageConfig(
-                            token_counts=(256,), seq_lengths=(256,), run_comm_overlap=False
-                        )
-                    }
-                ),
-            }
-        )
-        _, b300_anoms = run_l2_opbench(nvfp4_only_cfg, qwen_spec, l0, b300_like_l1)
-        assert any(a.code == "NVFP4_EPILOGUE_BOUND" for a in b300_anoms)
 
-    # L2 buffers must be gone even when pytest retains backend-discovery logs.
-    assert torch.cuda.memory_allocated() - allocated < 256 * 1024**2
 
-    # Run L4 Qwen3-1.7B training + prefill/decode inference on live GPU
-    l4_res, l4_anoms = run_l4_llmbench(cfg, qwen_spec, l0, l1)
-    assert len(l4_res.train_rows) >= 1
-    bf16_train = next(r for r in l4_res.train_rows if r.dtype == "bf16")
-    assert bf16_train.liger_enabled is True
-    assert bf16_train.phases and min(bf16_train.phases.model_dump().values()) > 0
-    assert bf16_train.adamw_impl == "single"
-    if "fp8_e4m3" in cfg.workload.dtypes:
-        fp8 = [r for r in l4_res.train_rows if r.dtype == "fp8_e4m3"]
-        if fp8:
-            assert all(r.fp8_linear_compiled for r in fp8)
-        else:
-            assert any(
-                a.code == "L4_TRAIN_VRAM_BUDGET_SKIPPED" and a.target == "l4_llm.train.fp8_e4m3"
-                for a in l4_anoms
-            )
-    assert bf16_train.peak_allocated_bytes is not None and bf16_train.peak_allocated_bytes > 0
-    assert bf16_train.tokens_per_joule is None and bf16_train.mean_power_watts is None
-    # The 256-token smoke step includes a full optimizer update. Check its
-    # measured work against this device's baseline at the actual step latency.
-    assert bf16_train.timing.p50_ms > 0
-    train_rate = 256 * 1000 / bf16_train.timing.p50_ms
-    train_tf = train_rate * qwen_spec.train_flops_per_token(256) / 1e12
-    assert bf16_train.tokens_per_sec_per_gpu == pytest.approx(train_rate)
-    assert bf16_train.achieved_tflops_per_gpu == pytest.approx(train_tf)
-    assert bf16_train.empirical_mfu_pct == pytest.approx(
-        100 * train_tf / l1.gpu.mamf_tflops["bf16"]
-    )
+def test_qwen_prefill_mfu_and_decode_bandwidth(
+    qwen_inputs: StageInputs, qwen_l4: L4Measurements
+) -> None:
+    cfg, spec, _, l1 = qwen_inputs
+    assert l1.gpu is not None
+    l4, _ = qwen_l4
+    bf16 = [r for r in l4.infer_rows if r.dtype == "bf16" and not r.adaptive]
+    (prefill,) = (r for r in bf16 if r.phase == "prefill")
+    assert prefill.cuda_graph_enabled and prefill.timing.p50_ms > 0
+    stage = cfg.stages.l4_llm
+    (pf,) = stage.infer_prefill_points
+    tokens_s = pf.batch_size * pf.seq_len * 1000 / prefill.timing.p50_ms
+    tflops = tokens_s * spec.fwd_flops_per_token(pf.seq_len, stage.logits_to_keep) / 1e12
+    assert prefill.tokens_per_sec_per_gpu == pytest.approx(tokens_s)
+    assert prefill.empirical_mfu_pct == pytest.approx(100 * tflops / l1.gpu.mamf_tflops["bf16"])
 
-    prefills = [r for r in l4_res.infer_rows if r.phase == "prefill"]
-    decodes = [r for r in l4_res.infer_rows if r.phase == "decode"]
-    assert len(prefills) >= 1
-    assert len(decodes) >= 2
-    bf16_pf = next(r for r in prefills if r.dtype == "bf16")
-    bf16_dec_b1 = next(r for r in decodes if r.dtype == "bf16" and r.batch_size == 1)
-    bf16_dec_b16 = next(r for r in decodes if r.dtype == "bf16" and r.batch_size == 16)
-    assert bf16_pf.empirical_mfu_pct is not None and bf16_pf.cuda_graph_enabled
-    assert bf16_dec_b1.cuda_graph_enabled is True
-    _, kv_reads = qwen_spec.decode_work_per_request(512, 16, "bf16")
-    for row in (bf16_dec_b1, bf16_dec_b16):
+    # A decode step reads the weights once, but each request has its own KV cache.
+    decode = {r.batch_size: r for r in bf16 if r.phase == "decode"}
+    assert decode[1].cuda_graph_enabled
+    for point in stage.infer_decode_points:
+        row = decode[point.batch_size]
         assert row.timing.p50_ms > 0
         rate = 1000 / row.timing.p50_ms
-        traffic = qwen_spec.weight_bytes("bf16") + row.batch_size * kv_reads
-        assert row.tokens_per_sec_per_gpu == pytest.approx(row.batch_size * rate)
+        _, kv_reads = spec.decode_work_per_request(point.context_len, point.gen_tokens, "bf16")
+        traffic = spec.weight_bytes("bf16") + point.batch_size * kv_reads
+        assert row.tokens_per_sec_per_gpu == pytest.approx(point.batch_size * rate)
         assert row.empirical_bwu_pct == pytest.approx(
             100 * traffic * rate / 1e9 / l1.gpu.hbm_triad_gbps
         )
-    assert bf16_dec_b16.tokens_per_sec_per_gpu > bf16_dec_b1.tokens_per_sec_per_gpu
+    assert decode[16].tokens_per_sec_per_gpu > decode[1].tokens_per_sec_per_gpu
 
-    # Run L3 closed-loop roofline + waterfall against live L2 + L4 results
-    l3_res, _ = run_l3_roofline(cfg, qwen_spec, l0, l1, l2_res, l4_res)
-    wf_key = "single_gpu_bf16_b1_s256_ga1"
-    fixed_bf16 = [i for i in l4_res.infer_rows if i.dtype == "bf16" and not i.adaptive]
-    assert {i.phase for i in fixed_bf16} == {"prefill", "decode"}
-    for i in fixed_bf16:
-        prediction = l3_res.match_inference(i)
+
+def test_qwen_roofline_closes_against_l4(
+    qwen_inputs: StageInputs, qwen_l2: L2Measurements, qwen_l4: L4Measurements
+) -> None:
+    l2, _ = qwen_l2
+    l4, _ = qwen_l4
+    l3, _ = run_l3_roofline(*qwen_inputs, l2=l2, l4=l4)
+    fixed_bf16 = [r for r in l4.infer_rows if r.dtype == "bf16" and not r.adaptive]
+    assert {r.phase for r in fixed_bf16} == {"prefill", "decode"}
+    for row in fixed_bf16:
+        prediction = l3.match_inference(row)
         assert prediction is not None and prediction.uses_l2_projections
         assert prediction.predicted_ms >= prediction.l1_floor_ms
-    assert wf_key in l3_res.waterfalls
-    wf = l3_res.waterfalls[wf_key]
+    train = l4.waterfall_rows["single_gpu_bf16_b1_s256_ga1"]
+    wf = l3.waterfalls[train.regime_key]
+    assert wf.l4_measured_ms == pytest.approx(train.timing.p50_ms)
     assert wf.l3_predicted_ms + wf.b6_mem_sync_residual_ms == pytest.approx(wf.l4_measured_ms)
 
-    # A subsequent CPU model must run without GPU patches.
+
+@pytest.mark.usefixtures("qwen_l4")
+def test_cpu_model_after_qwen_runs_without_gpu_patches(tiny_qwen: ModelSpec) -> None:
     cpu_cfg = BenchmarkConfig(workload=WorkloadConfig(use_liger_kernel=False))
     cpu_model, cpu_liger = build_synthetic_causal_lm(
         cpu_cfg, tiny_qwen, device="cpu", dtype=torch.float32, for_training=True

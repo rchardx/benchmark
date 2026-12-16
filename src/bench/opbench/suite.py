@@ -190,6 +190,33 @@ def _make_op_row(
     )
 
 
+def _nvfp4_epilogue_bound(
+    k: int, n: int, tflops: float | None, bandwidth_gbps: float | None
+) -> Anomaly | None:
+    """Compare the large-M attention projection limit with the measured NVFP4 ridge."""
+    if tflops is None or bandwidth_gbps is None:
+        return None
+    ridge = tflops * 1000 / bandwidth_gbps
+    # The fixed weight read vanishes per row as M grows; input and output traffic remain.
+    row_bytes = DTYPE_EFFECTIVE_BYTES["nvfp4"] * k + DTYPE_EFFECTIVE_BYTES["bf16"] * n
+    intensity = 2 * n * k / row_bytes
+    if intensity >= ridge:
+        return None
+    return Anomaly(
+        code="NVFP4_EPILOGUE_BOUND",
+        severity="info",
+        target="l2_opbench.attn_out.nvfp4",
+        detail=(
+            f"Unfused BF16 epilogue (2.0 B) caps attn_out ({k}x{n}) asymptotic AI at "
+            f"{intensity:.1f} FLOP/B below NVFP4 ridge {ridge:.1f} FLOP/B."
+        ),
+        remediation=(
+            "Fuse residual/RMSNorm and quantize epilogue output directly to "
+            "NVFP4 (0.5625 B/elem) or retain activations in L2 cache."
+        ),
+    )
+
+
 def _benchmark_gemms(
     *,
     cfg: BenchmarkConfig,
@@ -203,7 +230,6 @@ def _benchmark_gemms(
 ) -> tuple[list[OpBenchRow], list[Anomaly]]:
     rows: list[OpBenchRow] = []
     anomalies: list[Anomaly] = []
-    nvfp4_anomaly_emitted = False
 
     training = model_spec.training_gemms
     gemm_specs = dict(training)
@@ -219,7 +245,7 @@ def _benchmark_gemms(
         inference_sizes.update(p.batch_size * p.seq_len for p in stage.infer_prefill_points)
         gemm_specs.update({name: (k, n) for name, k, n, _ in model_spec.inference_projections})
 
-    for dtype in supported_dtypes:
+    for dtype in dict.fromkeys(supported_dtypes):
         mamf_tf, emp_bw = measured_ceilings(l1, gpu=device.type == "cuda", dtype=dtype)
         b_in = DTYPE_EFFECTIVE_BYTES[dtype]
         b_w = DTYPE_EFFECTIVE_BYTES[dtype]
@@ -231,34 +257,10 @@ def _benchmark_gemms(
             if dtype == "nvfp4" and (k_dim % 32 != 0 or n_dim % 16 != 0):
                 continue
 
-            if (
-                dtype == "nvfp4"
-                and epilogue_dt == "bf16"
-                and op_name == "attn_out"
-                and not nvfp4_anomaly_emitted
-                and mamf_tf is not None
-                and emp_bw is not None
-            ):
-                nvfp4_ref_ridge = mamf_tf * 1000 / emp_bw
-                ai_inf = (2.0 * n_dim * k_dim) / (b_in * k_dim + b_out * n_dim)
-                if ai_inf < nvfp4_ref_ridge:
-                    anomalies.append(
-                        Anomaly(
-                            code="NVFP4_EPILOGUE_BOUND",
-                            severity="info",
-                            target=f"l2_opbench.{op_name}.nvfp4",
-                            detail=(
-                                f"Unfused BF16 epilogue (2.0 B) caps {op_name} ({k_dim}x{n_dim}) "
-                                f"asymptotic AI at {ai_inf:.1f} FLOP/B below NVFP4 ridge "
-                                f"{nvfp4_ref_ridge:.1f} FLOP/B."
-                            ),
-                            remediation=(
-                                "Fuse residual/RMSNorm and quantize epilogue output directly to "
-                                "NVFP4 (0.5625 B/elem) or retain activations in L2 cache."
-                            ),
-                        )
-                    )
-                    nvfp4_anomaly_emitted = True
+            if dtype == "nvfp4" and epilogue_dt == "bf16" and op_name == "attn_out":
+                bound = _nvfp4_epilogue_bound(k_dim, n_dim, mamf_tf, emp_bw)
+                if bound is not None:
+                    anomalies.append(bound)
 
             # Cap token counts safely to memory budget (especially for 151,936-wide lm_head)
             max_op_bytes = int(free_bytes * 0.28)

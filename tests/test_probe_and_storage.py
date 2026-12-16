@@ -27,6 +27,7 @@ from bench.probe import (
     probe_and_resolve,
     run_l0_probe,
 )
+from bench.probe.telemetry import DeviceSensor
 from bench.runners import (
     discover_external_tools,
     parse_fio_json,
@@ -199,12 +200,16 @@ def test_cuda_visibility_follows_runtime_not_nvml(available: bool, count: int) -
         multi_processor_count=132,
         total_memory=80 * 1024**3,
     )
-    nvml = MagicMock()
+    nvml = MagicMock(NVMLError=RuntimeError)
     nvml.nvmlDeviceGetCount.return_value = 2
     nvml.nvmlDeviceGetHandleByIndex.side_effect = ["hidden", "visible"]
     nvml.nvmlDeviceGetHandleByUUID.return_value = "visible"
     nvml.nvmlDeviceGetUUID.return_value = f"GPU-{uuid}"
     nvml.nvmlDeviceGetPowerManagementLimit.side_effect = {"hidden": 300000, "visible": 700000}.get
+    nvml.nvmlDeviceGetPowerUsage.side_effect = {"hidden": 100000, "visible": 325500}.get
+    nvml.nvmlDeviceGetClockInfo.return_value = 1950
+    nvml.nvmlDeviceGetTotalEnergyConsumption.return_value = 91000
+    nvml.nvmlDeviceGetTemperature.side_effect = RuntimeError("unsupported")
     with (
         patch.dict("sys.modules", pynvml=nvml),
         patch.object(torch.version, "hip", None, create=True),
@@ -214,24 +219,36 @@ def test_cuda_visibility_follows_runtime_not_nvml(available: bool, count: int) -
         patch.object(torch.cuda, "mem_get_info", return_value=(0, props.total_memory)),
     ):
         backend, gpus, _ = discover_gpus()
-    if not available or not count:
-        assert backend == "cpu" and not gpus
-        return
-    assert backend == "cuda"
-    (gpu,) = gpus
-    assert (gpu.index, gpu.vram_free_bytes, gpu.power_limit_watts) == (0, 0, 700.0)
-    nvml.nvmlDeviceGetHandleByUUID.assert_called_once_with(f"GPU-{uuid}")
+        if not available or not count:
+            assert backend == "cpu" and not gpus
+            return
+        assert backend == "cuda"
+        (gpu,) = gpus
+        assert (gpu.index, gpu.vram_free_bytes, gpu.power_limit_watts) == (0, 0, 700.0)
+        sensor = DeviceSensor(gpu.index)
+        sample = sensor.sample(0.1, "L1_micro", 25)
+        assert sample.device_index == gpu.index and sample.temp_c is None
+        assert sample.power_watts == sensor.read_power_watts() == 325.5
+        assert sample.sm_clock_mhz == sensor.read_sm_clock_mhz() == 1950
+        assert sensor.read_energy_mj() == 91000
+        nvml.nvmlDeviceGetHandleByIndex.assert_not_called()
 
 
-def test_rocm_discovery_and_telemetry_follow_visible_hip_order() -> None:
+@pytest.mark.parametrize("readable", [(0, 1), (1,), ()])
+def test_rocm_discovery_and_telemetry_follow_visible_hip_order(readable: tuple[int, ...]) -> None:
     props = SimpleNamespace(
         name="AMD Instinct MI250", gcnArchName="gfx90a:xnack-", multi_processor_count=104
     )
-    smi = MagicMock()
+    smi = MagicMock(AmdSmiException=RuntimeError)
     smi.amdsmi_get_processor_handles.return_value = ["a", "hidden", "b"]
     smi.amdsmi_get_gpu_device_uuid.side_effect = lambda h: f"uuid-{h}"
     power = {"a": 250, "hidden": 450, "b": 350}
-    smi.amdsmi_get_power_info.side_effect = lambda h: {"average_socket_power": power[h]}
+    smi.amdsmi_get_power_info.side_effect = lambda h: {
+        "average_socket_power": "N/A",
+        "current_socket_power": power[h],
+    }
+    smi.amdsmi_get_clock_info.return_value = {"clk": 2300}
+    smi.amdsmi_get_temp_metric.return_value = 60
     sampler = TelemetrySampler(backend="rocm")
     with (
         patch.dict("sys.modules", amdsmi=smi),
@@ -240,15 +257,40 @@ def test_rocm_discovery_and_telemetry_follow_visible_hip_order() -> None:
         patch.object(torch.cuda, "device_count", return_value=2),
         patch.object(torch.cuda, "get_device_properties", return_value=props),
         patch.object(torch.cuda, "mem_get_info", return_value=(0, 64 * 1024**3)),
-        patch.object(torch.cuda, "_get_amdsmi_handler", lambda i: ("b", "a")[i], create=True),
-        patch.object(sampler._stop_event, "is_set", side_effect=[False, True]),
-        patch.object(sampler._stop_event, "wait"),
+        patch.object(torch.cuda, "_get_amdsmi_handler", create=True) as resolve,
     ):
+        resolve.side_effect = lambda i: ("b", "a")[i]
         backend, gpus, _ = discover_gpus()
-        sampler._run_loop()
+        # Losing sensor access after discovery must not renumber the remaining GPUs.
+        resolve.side_effect = [
+            h if i in readable else RuntimeError("unavailable") for i, h in enumerate(("b", "a"))
+        ]
+        sensors = DeviceSensor.visible()
+        sampler._record_tick(0.1, 25, sensors)
     assert (backend, gpus[0].arch_code, gpus[0].vram_free_bytes) == ("rocm", "gfx90a", 0)
     assert [(g.index, g.uuid) for g in gpus] == [(0, "uuid-b"), (1, "uuid-a")]
-    assert [(s.device_index, s.power_watts) for s in sampler.samples] == [(0, 350), (1, 250)]
+    if not readable:
+        (host,) = sampler.samples
+        assert host.device_index == -1 and host.cpu_util_pct == 25
+        return
+    assert [(s.device_index, s.power_watts) for s in sampler.samples] == [
+        (i, (350, 250)[i]) for i in readable
+    ]
+    for sensor, sample in zip(sensors, sampler.samples, strict=True):
+        assert sample.sm_clock_mhz == sensor.read_sm_clock_mhz() == 2300
+        assert sample.power_watts == sensor.read_power_watts()
+        assert (sample.temp_c, sample.mem_temp_c) == sensor.read_temperatures() == (60, 60)
+        assert sensor.read_energy_mj() is None
+    smi.amdsmi_get_clk_freq.assert_not_called()
+
+    # Missing and unsupported counters never become clock or efficiency measurements.
+    smi.amdsmi_get_power_info.side_effect = None
+    for value in (0, "N/A", 0xFFFFFFFF, None):
+        smi.amdsmi_get_power_info.return_value = {"average_socket_power": value}
+        smi.amdsmi_get_clock_info.return_value = {"clk": value}
+        sample = sensors[0].sample(0.2, "L1_micro", 25)
+        assert sample.sm_clock_mhz is sample.mem_clock_mhz is sample.power_watts is None
+        assert sample.temp_c == 60
 
 
 def test_cpu_only_resolution_disables_gpu_stages() -> None:

@@ -1,11 +1,11 @@
-"""Background out-of-band hardware telemetry sampler (NVML, AMDSMI, and psutil)."""
+"""Device readings shared by benchmark snapshots and background telemetry."""
 
 from __future__ import annotations
 
 import threading
 import time
 from collections import Counter, defaultdict
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from types import TracebackType
 from typing import Any, Self
 
@@ -22,19 +22,163 @@ def nvml_handle(pynvml: Any, device_index: int) -> Any:
     return pynvml.nvmlDeviceGetHandleByUUID(f"GPU-{identifier}")
 
 
-def _call_optional(
-    err_types: tuple[type[BaseException], ...],
-    fn: Callable[..., Any],
-    *args: Any,
-) -> Any:
-    try:
-        return fn(*args)
-    except err_types:
+def _positive_reading(value: object) -> float | None:
+    """Clocks in MHz and power in watts exclude zero, N/A and unsigned sentinels."""
+    return float(value) if isinstance(value, (int, float)) and 0 < value < 0xFFFF else None
+
+
+class DeviceSensor:
+    """Read only the counters requested by a measurement, in runtime device order."""
+
+    def __init__(self, device_index: int) -> None:
+        import torch
+
+        self.index = device_index
+        self._nvml: Any = None
+        self._amd: Any = None
+        self._errors: tuple[type[Exception], ...] = (
+            ImportError,
+            OSError,
+            RuntimeError,
+            AttributeError,
+            TypeError,
+            ValueError,
+            IndexError,
+        )
+        try:
+            if torch.version.hip is None:
+                import pynvml
+
+                self._errors += (pynvml.NVMLError,)
+                pynvml.nvmlInit()
+                self._handle = nvml_handle(pynvml, device_index)
+                self._nvml = pynvml
+            else:
+                import amdsmi
+
+                self._errors += (amdsmi.AmdSmiException,)
+                self._handle = torch.cuda._get_amdsmi_handler(device_index)
+                self._amd = amdsmi
+        except self._errors:
+            # A missing management API must not disable measurements on this GPU.
+            pass
+
+    @classmethod
+    def visible(cls) -> list[Self]:
+        """Only trace initialized sensors, retaining the original runtime ordinals."""
+        import torch
+
+        sensors = (cls(i) for i in range(torch.cuda.device_count()))
+        return [s for s in sensors if s._nvml is not None or s._amd is not None]
+
+    def _read[T](self, read: Callable[[], T]) -> T | None:
+        try:
+            return read()
+        except self._errors:
+            return None
+
+    def read_energy_mj(self) -> int | None:
+        if self._nvml is None:
+            return None
+        return self._read(lambda: int(self._nvml.nvmlDeviceGetTotalEnergyConsumption(self._handle)))
+
+    def read_power_watts(self) -> float | None:
+        if p := self._nvml:
+            return self._read(
+                lambda: _positive_reading(p.nvmlDeviceGetPowerUsage(self._handle) / 1000)
+            )
+        if a := self._amd:
+            info = self._read(lambda: a.amdsmi_get_power_info(self._handle))
+            if isinstance(info, dict):
+                for key in ("average_socket_power", "current_socket_power", "socket_power"):
+                    watts = _positive_reading(info.get(key))
+                    if watts is not None:
+                        return watts
         return None
+
+    def _clock_mhz(self, *, memory: bool) -> float | None:
+        def read() -> object:
+            if p := self._nvml:
+                kind = p.NVML_CLOCK_MEM if memory else p.NVML_CLOCK_SM
+                return p.nvmlDeviceGetClockInfo(self._handle, kind)
+            if a := self._amd:
+                # get_clk_freq's current value is a table index, not MHz.
+                kind = a.AmdSmiClkType.MEM if memory else a.AmdSmiClkType.GFX
+                return a.amdsmi_get_clock_info(self._handle, kind).get("clk")
+            return None
+
+        return _positive_reading(self._read(read))
+
+    def read_sm_clock_mhz(self) -> float | None:
+        return self._clock_mhz(memory=False)
+
+    def read_temperatures(self) -> tuple[float | None, float | None]:
+        """Return GPU and memory temperatures in degrees Celsius."""
+        if p := self._nvml:
+            return self._read(
+                lambda: float(p.nvmlDeviceGetTemperature(self._handle, p.NVML_TEMPERATURE_GPU))
+            ), None
+        if a := self._amd:
+
+            def temperature(kind: Any) -> float:
+                return float(
+                    a.amdsmi_get_temp_metric(self._handle, kind, a.AmdSmiTemperatureMetric.CURRENT)
+                )
+
+            return self._read(lambda: temperature(a.AmdSmiTemperatureType.JUNCTION)), self._read(
+                lambda: temperature(a.AmdSmiTemperatureType.HBM_0)
+            )
+        return None, None
+
+    def _ecc(self, *, corrected: bool) -> int:
+        p = self._nvml
+        if p is None:
+            return 0
+        count = self._read(
+            lambda: p.nvmlDeviceGetTotalEccErrors(
+                self._handle,
+                p.NVML_MEMORY_ERROR_TYPE_CORRECTED
+                if corrected
+                else p.NVML_MEMORY_ERROR_TYPE_UNCORRECTED,
+                p.NVML_VOLATILE_ECC,
+            )
+        )
+        return count if isinstance(count, int) else 0
+
+    def read_ecc_counts(self) -> tuple[int, int]:
+        """Return corrected and uncorrected volatile ECC totals."""
+        return self._ecc(corrected=True), self._ecc(corrected=False)
+
+    def sample(self, timestamp_s: float, stage: str, cpu_pct: float) -> TelemetrySample:
+        util = throttle = None
+        if p := self._nvml:
+            util = self._read(lambda: float(p.nvmlDeviceGetUtilizationRates(self._handle).gpu))
+            throttle = self._read(
+                lambda: int(p.nvmlDeviceGetCurrentClocksThrottleReasons(self._handle))
+            )
+        elif a := self._amd:
+            util = self._read(
+                lambda: float(a.amdsmi_get_gpu_activity(self._handle).get("gfx_activity"))
+            )
+        gpu_temp, mem_temp = self.read_temperatures()
+        return TelemetrySample(
+            timestamp_s=timestamp_s,
+            stage=stage,
+            device_index=self.index,
+            cpu_util_pct=cpu_pct,
+            sm_clock_mhz=self.read_sm_clock_mhz(),
+            mem_clock_mhz=self._clock_mhz(memory=True),
+            power_watts=self.read_power_watts(),
+            temp_c=gpu_temp,
+            mem_temp_c=mem_temp,
+            util_pct=util,
+            throttle_reasons=throttle,
+            ecc_uncorrected=self._ecc(corrected=False),
+        )
 
 
 class TelemetrySampler:
-    """Non-blocking background daemon sampling GPU clocks/power/thermals/ECC and CPU utilization."""
+    """Collect one host reading per tick and a bounded trace of device readings."""
 
     def __init__(
         self,
@@ -56,23 +200,24 @@ class TelemetrySampler:
         self._t0 = 0.0
 
     def set_stage(self, stage: str) -> None:
-        """Tag subsequent telemetry samples with the currently executing stage name."""
         with self._lock:
             self._stage = stage
 
     @property
     def samples(self) -> list[TelemetrySample]:
-        """Return a thread-safe snapshot list of collected telemetry samples."""
         with self._lock:
             return list(self._samples)
 
+    @property
+    def stage_cpu_usage(self) -> dict[str, HostCpuUsage]:
+        with self._lock:
+            return {s: HostCpuUsage.from_counts(c) for s, c in self._cpu_counts.items()}
+
     def start(self) -> None:
-        """Start the background telemetry sampling thread."""
         if self._thread is not None and self._thread.is_alive():
             return
         self._stop_event.clear()
         self._t0 = time.monotonic()
-        psutil.cpu_percent(interval=None)
         self._thread = threading.Thread(
             target=self._run_loop,
             name="bench-telemetry-sampler",
@@ -81,7 +226,6 @@ class TelemetrySampler:
         self._thread.start()
 
     def stop(self) -> list[TelemetrySample]:
-        """Stop background sampling and return all captured `TelemetrySample` entries."""
         self._stop_event.set()
         if self._thread is not None:
             self._thread.join(timeout=2.0)
@@ -118,7 +262,6 @@ class TelemetrySampler:
         device_index: int = 0,
         stage: str | None = None,
     ) -> float | None:
-        """Compute mean GPU power draw in Watts for a given device (and optional stage filter)."""
         vals = [
             s.power_watts
             for s in self.samples
@@ -128,207 +271,31 @@ class TelemetrySampler:
         ]
         return (sum(vals) / len(vals)) if vals else None
 
-    @property
-    def stage_cpu_usage(self) -> dict[str, HostCpuUsage]:
+    def _record_tick(
+        self, timestamp_s: float, cpu_pct: float, sensors: Sequence[DeviceSensor]
+    ) -> None:
         with self._lock:
-            return {s: HostCpuUsage.from_counts(c) for s, c in self._cpu_counts.items()}
-
-    def _append_batch(self, batch: list[TelemetrySample]) -> None:
-        if not batch:
-            return
-        with self._lock:
-            # psutil reports tenths of a percent once per tick, shared by all GPUs.
-            # Keep the full-run histogram even after the raw trace fills up.
-            tick = batch[0]
-            if tick.cpu_util_pct is not None:
-                self._cpu_counts[tick.stage][tick.cpu_util_pct] += 1
+            stage = self._stage
+            # psutil reports tenths of a percent once per tick, independent of GPU count.
+            self._cpu_counts[stage][cpu_pct] += 1
             remaining = self.max_samples - len(self._samples)
-            if remaining > 0:
-                self._samples.extend(batch[:remaining])
+        if remaining <= 0:
+            return
+        # Never hold the stage lock across driver calls.
+        batch = [sensor.sample(timestamp_s, stage, cpu_pct) for sensor in sensors[:remaining]]
+        if not batch:
+            batch = [TelemetrySample(timestamp_s=timestamp_s, stage=stage, cpu_util_pct=cpu_pct)]
+        with self._lock:
+            self._samples.extend(batch)
 
     def _run_loop(self) -> None:
-        nvml_handles: list[Any] = []
-        pynvml_mod: Any = None
-        nvml_errs: tuple[type[BaseException], ...] = (
-            ImportError,
-            OSError,
-            RuntimeError,
-            AttributeError,
-            ValueError,
-        )
-        amdsmi_handles: list[Any] = []
-        amdsmi_mod: Any = None
-        amdsmi_errs: tuple[type[BaseException], ...] = (
-            ImportError,
-            OSError,
-            RuntimeError,
-            AttributeError,
-            ValueError,
-        )
-
-        if self._backend in (None, "cuda"):
-            try:
-                import pynvml
-
-                nvml_exc = getattr(pynvml, "NVMLError", None)
-                if isinstance(nvml_exc, type) and issubclass(nvml_exc, BaseException):
-                    nvml_errs = (nvml_exc, *nvml_errs)
-                pynvml.nvmlInit()
-                import torch
-
-                nvml_handles = [nvml_handle(pynvml, i) for i in range(torch.cuda.device_count())]
-                pynvml_mod = pynvml
-            except nvml_errs:
-                nvml_handles = []
-
-        if not nvml_handles and self._backend in (None, "rocm"):
-            try:
-                import amdsmi
-                import torch
-
-                amd_exc = getattr(amdsmi, "AmdSmiException", None)
-                if isinstance(amd_exc, type) and issubclass(amd_exc, BaseException):
-                    amdsmi_errs = (amd_exc, *amdsmi_errs)
-                amdsmi_handles = [
-                    torch.cuda._get_amdsmi_handler(i) for i in range(torch.cuda.device_count())
-                ]
-                amdsmi_mod = amdsmi
-            except amdsmi_errs:
-                amdsmi_handles = []
-
+        sensors = [] if self._backend == "cpu" else DeviceSensor.visible()
+        # psutil tracks the previous reading per thread.
+        psutil.cpu_percent(interval=None)
         while not self._stop_event.is_set():
-            tick_start = time.monotonic()
-            rel_t = round(tick_start - self._t0, 4)
-            with self._lock:
-                stage = self._stage
-            cpu_pct = float(psutil.cpu_percent(interval=None))
-
-            batch: list[TelemetrySample] = []
-            if nvml_handles and pynvml_mod is not None:
-                for idx, h in enumerate(nvml_handles):
-                    batch.append(
-                        _sample_nvml_device(pynvml_mod, nvml_errs, h, idx, rel_t, stage, cpu_pct)
-                    )
-            elif amdsmi_handles and amdsmi_mod is not None:
-                for idx, h in enumerate(amdsmi_handles):
-                    batch.append(
-                        _sample_amdsmi_device(
-                            amdsmi_mod, amdsmi_errs, h, idx, rel_t, stage, cpu_pct
-                        )
-                    )
-            else:
-                batch.append(
-                    TelemetrySample(
-                        timestamp_s=rel_t,
-                        device_index=-1,
-                        stage=stage,
-                        cpu_util_pct=cpu_pct,
-                    )
-                )
-
-            self._append_batch(batch)
-            elapsed = time.monotonic() - tick_start
-            wait_s = max(0.001, self.interval_s - elapsed)
-            self._stop_event.wait(wait_s)
-
-
-def _sample_nvml_device(
-    pynvml: Any,
-    err_types: tuple[type[BaseException], ...],
-    handle: Any,
-    idx: int,
-    rel_t: float,
-    stage: str,
-    cpu_pct: float,
-) -> TelemetrySample:
-    sm_clk = _call_optional(err_types, pynvml.nvmlDeviceGetClockInfo, handle, pynvml.NVML_CLOCK_SM)
-    mem_clk = _call_optional(
-        err_types, pynvml.nvmlDeviceGetClockInfo, handle, pynvml.NVML_CLOCK_MEM
-    )
-    pwr_mw = _call_optional(err_types, pynvml.nvmlDeviceGetPowerUsage, handle)
-    temp_c = _call_optional(
-        err_types, pynvml.nvmlDeviceGetTemperature, handle, pynvml.NVML_TEMPERATURE_GPU
-    )
-    util = _call_optional(err_types, pynvml.nvmlDeviceGetUtilizationRates, handle)
-    throttle = _call_optional(err_types, pynvml.nvmlDeviceGetCurrentClocksThrottleReasons, handle)
-    ecc_unc = _call_optional(
-        err_types,
-        pynvml.nvmlDeviceGetTotalEccErrors,
-        handle,
-        pynvml.NVML_MEMORY_ERROR_TYPE_UNCORRECTED,
-        pynvml.NVML_VOLATILE_ECC,
-    )
-
-    return TelemetrySample(
-        timestamp_s=rel_t,
-        device_index=idx,
-        stage=stage,
-        sm_clock_mhz=float(sm_clk) if sm_clk is not None else None,
-        mem_clock_mhz=float(mem_clk) if mem_clk is not None else None,
-        power_watts=round(float(pwr_mw) / 1000.0, 2) if pwr_mw is not None else None,
-        temp_c=float(temp_c) if temp_c is not None else None,
-        util_pct=float(util.gpu) if util is not None else None,
-        throttle_reasons=int(throttle) if throttle is not None else None,
-        ecc_uncorrected=int(ecc_unc) if isinstance(ecc_unc, int) else 0,
-        cpu_util_pct=cpu_pct,
-    )
-
-
-def _sample_amdsmi_device(
-    amdsmi: Any,
-    err_types: tuple[type[BaseException], ...],
-    handle: Any,
-    idx: int,
-    rel_t: float,
-    stage: str,
-    cpu_pct: float,
-) -> TelemetrySample:
-    pwr_info = _call_optional(err_types, amdsmi.amdsmi_get_power_info, handle)
-    power_w: float | None = None
-    if isinstance(pwr_info, dict):
-        raw_p = pwr_info.get("average_socket_power") or pwr_info.get("current_socket_power")
-        if raw_p is not None and str(raw_p).replace(".", "", 1).isdigit():
-            power_w = float(raw_p)
-
-    act = _call_optional(err_types, amdsmi.amdsmi_get_gpu_activity, handle)
-    util_pct = (
-        float(act["gfx_activity"])
-        if (isinstance(act, dict) and act.get("gfx_activity") is not None)
-        else None
-    )
-
-    clk = _call_optional(err_types, amdsmi.amdsmi_get_clock_info, handle, amdsmi.AmdSmiClkType.GFX)
-    sm_clk = float(clk["clk"]) if (isinstance(clk, dict) and clk.get("clk") is not None) else None
-
-    mclk = _call_optional(err_types, amdsmi.amdsmi_get_clock_info, handle, amdsmi.AmdSmiClkType.MEM)
-    mem_clk = (
-        float(mclk["clk"]) if (isinstance(mclk, dict) and mclk.get("clk") is not None) else None
-    )
-
-    t_val = _call_optional(
-        err_types,
-        amdsmi.amdsmi_get_temp_metric,
-        handle,
-        amdsmi.AmdSmiTemperatureType.JUNCTION,
-        amdsmi.AmdSmiTemperatureMetric.CURRENT,
-    )
-    mt_val = _call_optional(
-        err_types,
-        amdsmi.amdsmi_get_temp_metric,
-        handle,
-        amdsmi.AmdSmiTemperatureType.HBM_0,
-        amdsmi.AmdSmiTemperatureMetric.CURRENT,
-    )
-
-    return TelemetrySample(
-        timestamp_s=rel_t,
-        device_index=idx,
-        stage=stage,
-        sm_clock_mhz=sm_clk,
-        mem_clock_mhz=mem_clk,
-        power_watts=power_w,
-        temp_c=float(t_val) if t_val is not None else None,
-        mem_temp_c=float(mt_val) if mt_val is not None else None,
-        util_pct=util_pct,
-        cpu_util_pct=cpu_pct,
-    )
+            start = time.monotonic()
+            self._record_tick(
+                round(start - self._t0, 4), psutil.cpu_percent(interval=None), sensors
+            )
+            elapsed = time.monotonic() - start
+            self._stop_event.wait(max(0.001, self.interval_s - elapsed))

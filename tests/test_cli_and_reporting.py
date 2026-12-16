@@ -6,6 +6,7 @@ import json
 import re
 import sys
 from pathlib import Path
+from unittest.mock import Mock
 
 import pyarrow.parquet as pq
 import pytest
@@ -76,6 +77,22 @@ from bench.reporting.metrics import percent_of_peak
 
 def _sample_timing(p50: float) -> TimingSummary:
     return TimingSummary.from_samples_ms([p50 * 0.99, p50, p50, p50 * 1.02], warmup_iters=5)
+
+
+def _trace_sensor(index: int) -> Mock:
+    sensor = Mock()
+    sensor.sample.side_effect = lambda t, stage, cpu: TelemetrySample(
+        timestamp_s=t,
+        device_index=index,
+        stage=stage,
+        cpu_util_pct=cpu,
+        sm_clock_mhz=1980.0 - 10 * t,
+        power_watts=1042.0,
+        temp_c=61.0 + 2 * t,
+        mem_temp_c=65.0 + 2 * t,
+        util_pct=96.0,
+    )
+    return sensor
 
 
 def _mock_dp8(
@@ -167,22 +184,8 @@ def _mock_dp8(
             pass
 
         def set_stage(self, stage: str) -> None:
-            i = len(self.samples)
-            self._append_batch(
-                [
-                    TelemetrySample(
-                        timestamp_s=0.1 * i,
-                        device_index=0,
-                        stage=stage,
-                        sm_clock_mhz=1980.0 - i,
-                        power_watts=1042.0,
-                        temp_c=61.0 + 0.2 * i,
-                        mem_temp_c=65.0 + 0.2 * i,
-                        util_pct=96.0,
-                        cpu_util_pct=18.0,
-                    )
-                ]
-            )
+            super().set_stage(stage)
+            self._record_tick(0.1 * len(self.samples), 18.0, [_trace_sensor(0)])
 
     def _cpu(_cfg: BenchmarkConfig, _l0: L0ProbeResult) -> CpuMicroResult:
         return CpuMicroResult(
@@ -561,21 +564,20 @@ def _mock_dp8(
     monkeypatch.setattr(llmbench, "run_l4_llmbench", _l4)
 
 
-def test_host_load_warning_counts_ticks_once_and_excludes_cpu_stages() -> None:
-    sampler = TelemetrySampler(max_samples=80)
+@pytest.mark.parametrize(("devices", "cap"), [(0, 10), (1, 10), (8, 79)])
+def test_host_load_uses_all_ticks_independent_of_trace_size(devices: int, cap: int) -> None:
+    sampler = TelemetrySampler(max_samples=cap)
+    sensors = [_trace_sensor(i) for i in range(devices)]
     for stage, readings in (
         ("L1_micro", [98] * 10),
         ("L2_opbench", [97] * 9),
         ("L4_llmbench", [70, 90] * 5),
     ):
+        sampler.set_stage(stage)
         for t, usage in enumerate(readings):
-            sampler._append_batch(
-                [
-                    TelemetrySample(timestamp_s=t, device_index=i, stage=stage, cpu_util_pct=usage)
-                    for i in range(8)
-                ]
-            )
-    assert len(sampler.samples) == 80
+            sampler._record_tick(t, usage, sensors)
+    assert len(sampler.samples) == cap
+    assert sum(s.sample.call_count for s in sensors) == (cap if devices else 0)
     assert {s.stage for s in sampler.samples} == {"L1_micro"}
     cpu = sampler.stage_cpu_usage
     assert cpu["L2_opbench"].ticks == 9 and cpu["L2_opbench"].median_pct == 97

@@ -318,74 +318,77 @@ def event_timer(monkeypatch: pytest.MonkeyPatch) -> EventTimer:
 
 
 @pytest.mark.parametrize(
-    ("call_ms", "batch", "repeats", "samples"),
+    ("mode", "call_ms", "cold_limit", "repeats", "samples"),
     [
-        (0.125, True, 32, 4),
-        (8.0, True, 1, 4),
-        (1 / 128, True, 256, 8),
-        (0.001, True, 256, 9),
-        (0.125, False, 1, 9),
+        ("batched", 8.0, 128, 1, 4),
+        ("batched", 0.125, 128, 32, 4),
+        ("batched", 1 / 128, 128, 256, 8),
+        ("batched", 0.001, 128, 256, 9),
+        ("single", 0.125, 128, 1, 9),
+        ("cold", 8.0, 128, 1, 4),
+        ("cold", 0.125, None, 1, 9),
+        ("cold", 0.125, 64, 1, 64),
+        ("cold", 0.125, 128, 1, 128),
     ],
 )
-def test_hot_samples_report_per_call_latency(
+def test_event_budget_counts_samples_and_timed_calls_only(
     event_timer: EventTimer,
     timing_budget: StatisticalRigorConfig,
+    mode: str,
     call_ms: float,
-    batch: bool,
+    cold_limit: int | None,
     repeats: int,
     samples: int,
 ) -> None:
-    stats = timing_budget.model_copy(update={"flush_llc_cache": False, "max_cold_gpu_iters": 200})
-    result = event_timer(stats, repeat(call_ms), batch)
-    assert result.iters == samples and result.repeats_per_sample == repeats
+    stats = timing_budget.model_copy(
+        update={"flush_llc_cache": mode == "cold", "max_cold_gpu_iters": cold_limit}
+    )
+    # Even with batching requested, a cold call needs its own eviction and event pair.
+    result = event_timer(stats, repeat(call_ms), mode != "single")
+    measured_ms = samples * repeats * call_ms
+    assert result.iters == samples
+    assert result.repeats_per_sample == repeats
+    assert result.min_ms == pytest.approx(call_ms)
     assert result.p50_ms == pytest.approx(call_ms)
-    assert result.measured_ms == pytest.approx(samples * repeats * call_ms)
-    assert result.meets_requirements(stats) == (samples * repeats * call_ms >= stats.min_measure_ms)
+    assert result.max_ms == pytest.approx(call_ms)
+    assert result.measured_ms == pytest.approx(measured_ms)
+    assert result.meets_requirements(stats) == (measured_ms >= stats.min_measure_ms)
     assert result.cold_trial_p50_ms is None
 
 
 @pytest.mark.parametrize(
-    ("call_ms", "limit", "samples"),
-    [(0.125, None, 9), (0.125, 64, 64), (0.125, 128, 128), (8.0, 128, 4)],
+    ("policy", "first_count", "second"),
+    [
+        pytest.param({"flush_llc_cache": False}, 9, [], id="hot-no-retry"),
+        pytest.param({"repeat_noisy_cold_gpu": False}, 9, [], id="cold-no-retry"),
+        pytest.param({"adaptive_cv_stop": False}, 4, [5.0] * 4, id="fixed-budget"),
+        pytest.param({}, 9, [5.0] * 4, id="stable-retry"),
+        pytest.param({}, 9, [20.0] + [5.0] * 8, id="noisy-retry"),
+    ],
 )
-def test_cold_samples_exclude_eviction_and_never_batch(
+def test_cv_budget_and_pooled_trial_distribution(
     event_timer: EventTimer,
     timing_budget: StatisticalRigorConfig,
-    call_ms: float,
-    limit: int | None,
-    samples: int,
+    policy: dict[str, bool],
+    first_count: int,
+    second: list[float],
 ) -> None:
-    stats = timing_budget.model_copy(update={"max_cold_gpu_iters": limit})
-    result = event_timer(stats, repeat(call_ms), True)
-    assert result.iters == samples and result.repeats_per_sample == 1
-    assert result.measured_ms == pytest.approx(samples * call_ms)
-    assert result.meets_requirements(stats) == (samples * call_ms >= stats.min_measure_ms)
-    assert result.cold_trial_p50_ms is None
-
-
-@pytest.mark.parametrize("repeat_noisy", [False, True])
-def test_cold_trial_distribution_includes_every_measured_call(
-    event_timer: EventTimer, timing_budget: StatisticalRigorConfig, repeat_noisy: bool
-) -> None:
-    stats = timing_budget.model_copy(
-        update={"repeat_noisy_cold_gpu": repeat_noisy, "max_cold_gpu_iters": 128}
-    )
+    stats = timing_budget.model_copy(update={"max_cold_gpu_iters": 128, **policy})
+    # Duration is met immediately. Noise can consume the ordinary budget, not the extension.
     warmup = [500.0] * stats.warmup_iters
-    first = [20.0] + [4.0] * (stats.max_measure_iters - 1)
-    second = [5.0] * stats.min_measure_iters if repeat_noisy else []
-    result = event_timer(stats, iter(warmup + first + warmup + second), True)
+    first = [20.0] + [4.0] * (first_count - 1)
+    calls = warmup + first + (warmup + second if second else [])
+    result = event_timer(stats, iter(calls), False)
     expected = TimingSummary.from_samples_ms(
-        first + second, warmup_iters=len(warmup) * (1 + repeat_noisy)
+        first + second, warmup_iters=len(warmup) * (2 if second else 1)
     )
-    assert result.model_dump(exclude={"cold_trial_p50_ms"}) == expected.model_dump(
-        exclude={"cold_trial_p50_ms"}
-    )
-    assert not result.meets_requirements(stats)
-    if repeat_noisy:
-        assert result.cold_trial_p50_ms == (4.0, 5.0)
+    if second:
+        expected = expected.model_copy(update={"cold_trial_p50_ms": (4.0, 5.0)})
         assert result.cold_p50_spread_pct == pytest.approx(200 / 9)
     else:
         assert result.cold_p50_spread_pct is None
+    assert result == expected
+    assert not result.meets_requirements(stats)
 
 
 def test_core_result_bundle_roundtrip() -> None:

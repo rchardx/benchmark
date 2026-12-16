@@ -28,90 +28,9 @@ from bench.kernels.triton_ops import (
     run_triton_llc_bandwidth,
     run_triton_sm_clock_probe,
 )
-from bench.probe.telemetry import TelemetrySampler, nvml_handle
+from bench.probe.telemetry import DeviceSensor, TelemetrySampler
 
 _GPU_SUITE_ERRS = (ImportError, AttributeError, RuntimeError, ValueError, TypeError, OSError)
-
-
-class _GpuEnergyTracker:
-    """Read GPU energy (mJ), power (W) and SM/GFX clock (MHz) via NVML / AMDSMI."""
-
-    def __init__(self, device_index: int) -> None:
-        self.device_index = device_index
-        self._nvml_handle: Any = None
-        self._pynvml: Any = None
-        self._nvml_err_cls: type[BaseException] = RuntimeError
-        self._amdsmi: Any = None
-        self._amdsmi_handle: Any = None
-        self._amd_err_cls: type[BaseException] = RuntimeError
-
-        if torch.version.hip is None:
-            try:
-                import pynvml
-
-                self._nvml_err_cls = getattr(pynvml, "NVMLError", RuntimeError)
-                pynvml.nvmlInit()
-                self._pynvml = pynvml
-                self._nvml_handle = nvml_handle(pynvml, device_index)
-            except (*_GPU_SUITE_ERRS, self._nvml_err_cls):
-                self._nvml_handle = None
-        else:
-            try:
-                import amdsmi
-
-                self._amd_err_cls = getattr(amdsmi, "AmdSmiException", RuntimeError)
-                self._amdsmi = amdsmi
-                self._amdsmi_handle = torch.cuda._get_amdsmi_handler(device_index)
-            except (*_GPU_SUITE_ERRS, self._amd_err_cls):
-                self._amdsmi_handle = None
-
-    def read_energy_mj(self) -> int | None:
-        if self._nvml_handle is not None:
-            try:
-                return int(self._pynvml.nvmlDeviceGetTotalEnergyConsumption(self._nvml_handle))
-            except (*_GPU_SUITE_ERRS, self._nvml_err_cls):
-                return None
-        return None
-
-    def read_power_watts(self) -> float | None:
-        if self._nvml_handle is not None:
-            try:
-                mw = self._pynvml.nvmlDeviceGetPowerUsage(self._nvml_handle)
-                return float(mw) / 1000.0 if mw > 0 else None
-            except (*_GPU_SUITE_ERRS, self._nvml_err_cls):
-                return None
-        if self._amdsmi_handle is not None:
-            try:
-                info = self._amdsmi.amdsmi_get_power_info(self._amdsmi_handle)
-                for key in ("average_socket_power", "current_socket_power", "socket_power"):
-                    # Unsupported fields can be "N/A" or unsigned integer sentinels.
-                    val = info.get(key)
-                    if isinstance(val, (int, float)) and 0 < val < 0xFFFF:
-                        return float(val)
-            except (*_GPU_SUITE_ERRS, self._amd_err_cls):
-                return None
-        return None
-
-    def read_sm_clock_mhz(self) -> float | None:
-        if self._nvml_handle is not None:
-            try:
-                clk = self._pynvml.nvmlDeviceGetClockInfo(
-                    self._nvml_handle, self._pynvml.NVML_CLOCK_SM
-                )
-                return float(clk) if clk > 0 else None
-            except (*_GPU_SUITE_ERRS, self._nvml_err_cls):
-                return None
-        if self._amdsmi_handle is not None:
-            try:
-                # get_clk_freq's "current" is a frequency-table index, not MHz.
-                info = self._amdsmi.amdsmi_get_clock_info(
-                    self._amdsmi_handle, self._amdsmi.AmdSmiClkType.GFX
-                )
-                clk = info.get("clk")
-                return float(clk) if isinstance(clk, (int, float)) and 0 < clk < 0xFFFF else None
-            except (*_GPU_SUITE_ERRS, self._amd_err_cls):
-                return None
-        return None
 
 
 _WEIGHT_WIDTH = 8192
@@ -400,7 +319,7 @@ def _sweep_device_mamf(
     bandwidth_gbps: float,
     launch_us: float | None,
     stats: StatisticalRigorConfig,
-    energy: _GpuEnergyTracker,
+    energy: DeviceSensor,
     controls: tuple[tuple[int, int, int], ...],
     sampler: TelemetrySampler | None = None,
 ) -> tuple[dict[str, GemmSweep], dict[str, float], float | None]:
@@ -528,7 +447,7 @@ def run_gpu_microbench(
 
     dev0 = torch.device("cuda:0")
     llc0 = l0.gpus[0].l2_or_llc_bytes
-    energy0 = _GpuEnergyTracker(0)
+    energy0 = DeviceSensor(0)
 
     # 1. Tier-3 NVRTC / HIPRTC microarchitectural probes on primary GPU 0
     t3 = run_tier3_gpu_probes(0)
@@ -606,7 +525,7 @@ def run_gpu_microbench(
     for idx in range(1, n_visible):
         devi = torch.device(f"cuda:{idx}")
         llci = l0.gpus[idx].l2_or_llc_bytes
-        energyi = _GpuEnergyTracker(idx)
+        energyi = DeviceSensor(idx)
         sm_i, clk_i = run_triton_sm_clock_probe(devi)
         babel_i = run_triton_babelstream(
             device=devi,

@@ -2,7 +2,6 @@
 
 import os
 import subprocess
-import sys
 from contextlib import nullcontext
 from pathlib import Path
 from unittest.mock import Mock
@@ -15,7 +14,6 @@ from bench.config.schemas import StatisticalRigorConfig
 from bench.core.models import (
     CollectivesResult,
     GemmSample,
-    GemmSweep,
     GpuMicroResult,
     L0ProbeResult,
     TimingSummary,
@@ -37,7 +35,6 @@ from bench.microbench.cpu import suite as cpu
 from bench.microbench.gpu import suite as gpu_suite
 from bench.microbench.gpu.suite import _measure_sweep, _target_m, gpu_measurement_findings
 from bench.microbench.network import suite as network
-from bench.microbench.stability.suite import _DeviceStabilitySensor
 from bench.probe import run_l0_probe
 from bench.probe.auto_discover import discover_gpus
 from bench.runners import nccl_rccl_runner, perftest_runner
@@ -169,37 +166,6 @@ def test_gemm_telemetry_brackets_hot_timing_and_stays_with_shape(
     assert efficiency == {"bf16": 4.8}
 
 
-@pytest.mark.parametrize(("index", "watts"), [(0, 350), (1, 250)])
-def test_rocm_sensors_use_visible_hip_order_and_mhz(
-    monkeypatch: pytest.MonkeyPatch, index: int, watts: int
-) -> None:
-    amd = Mock()
-    amd.amdsmi_get_processor_handles.return_value = ["a", "hidden", "b"]
-    amd.amdsmi_get_clk_freq.return_value = {"current": 2}
-    amd.amdsmi_get_temp_metric.return_value = 60
-    power = {"a": 250, "hidden": 450, "b": 350}
-    amd.amdsmi_get_power_info.side_effect = lambda h: {"average_socket_power": power[h]}
-    monkeypatch.setitem(sys.modules, "amdsmi", amd)
-    monkeypatch.setattr(torch.version, "hip", "6.4")
-    monkeypatch.setattr(torch.cuda, "_get_amdsmi_handler", lambda i: ("b", "a")[i], raising=False)
-    energy = gpu_suite._GpuEnergyTracker(index)
-    sensor = _DeviceStabilitySensor(index)
-    assert energy.read_power_watts() == watts
-    for clk, expected in [(2300, 2300), (0, None), ("N/A", None), (0xFFFFFFFF, None)]:
-        amd.amdsmi_get_clock_info.return_value = {"clk": clk}
-        assert energy.read_sm_clock_mhz() == expected
-        assert sensor.sample()[:2] == (expected, watts)
-    amd.amdsmi_get_power_info.side_effect = None
-    amd.amdsmi_get_power_info.return_value = {
-        "average_socket_power": "N/A",
-        "current_socket_power": 350,
-    }
-    assert energy.read_power_watts() == 350
-    amd.amdsmi_get_power_info.return_value = {"average_socket_power": 0xFFFFFFFF}
-    assert energy.read_power_watts() is None
-    amd.amdsmi_get_clk_freq.assert_not_called()
-
-
 def test_projection_controls_can_win_without_changing_the_plateau() -> None:
     sweep = _measure_sweep(
         "bf16",
@@ -325,24 +291,31 @@ def test_gemm_shape_drop_requires_reliable_comparable_shapes(
     fixed: bool, tflops: float, clock: float | None, noisy: bool, expected: bool
 ) -> None:
     stats = StatisticalRigorConfig()
-    small = _gemm_sample(4096, 4096, 4096, 1000)
-    rectangle = _gemm_sample(4096, 6144, 2048, 1500)
-    nk = (4096, 4096) if fixed else (6144, 6144)
-    large = _gemm_sample(6144, *nk, tflops, jitter=0.05 if noisy else 0)
-    small.sm_clock_mhz = rectangle.sm_clock_mhz = 2000
-    large.sm_clock_mhz = clock
-    sweep = GemmSweep(
-        # Square controls follow the fixed-weight sweep, regardless of M.
-        samples=[small, rectangle, large] if fixed else [rectangle, large, small],
-        fixed_nk=nk if fixed else None,
-        stop_reason="memory_limit",
+    small = (4096, 8192, 8192) if fixed else (4096, 4096, 4096)
+    projection = (4096, 6144, 2048)  # Faster but not comparable to either series.
+
+    def measure(m: int, n: int, k: int) -> GemmSample:
+        shape = (m, n, k)
+        rate = {small: 1000, projection: 1500}.get(shape, tflops)
+        point = _gemm_sample(m, n, k, rate, jitter=0.05 if noisy and m == 8192 else 0)
+        point.sm_clock_mhz = clock if m == 8192 else 2000
+        return point
+
+    sweep = _measure_sweep(
+        "bf16",
+        measure,
+        budget_bytes=8 * 3 * 8192**2,
+        bandwidth_gbps=8000,
+        launch_us=5,
+        stats=stats,
+        controls=(projection, (4096, 4096, 4096)),
     )
     gpu = GpuMicroResult(hbm_triad_gbps=8000, mamf_sweeps={"bf16": sweep})
     drops = [a for a in gpu_measurement_findings(gpu, stats) if a.code == "GEMM_SHAPE_DROP"]
     assert len(drops) == int(expected)
     if expected:
         assert drops[0].severity == "info"
-        assert "4096 to 6144" in drops[0].detail
+        assert "4096 to 8192" in drops[0].detail
         assert ("MHz" in drops[0].detail) == (clock is not None)
         assert ("M sweep" in drops[0].detail) == fixed
 
