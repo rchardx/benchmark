@@ -22,7 +22,7 @@ def run_l1_microbench(
     anomalies: list[Anomaly] = []
     result = L1MicroResult(cpu=run_cpu_microbench(cfg, l0) if stage.run_cpu else CpuMicroResult())
     if stage.run_gpu:
-        result.gpu = run_gpu_microbench(cfg, l0)
+        result.gpu = run_gpu_microbench(cfg, l0, sampler)
         if result.gpu is not None:
             anomalies.extend(gpu_measurement_findings(result.gpu, cfg.workload.stats))
     if stage.run_interconnect:

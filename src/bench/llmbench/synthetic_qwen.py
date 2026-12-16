@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import inspect
 import math
 from typing import Any
 
@@ -306,9 +305,8 @@ def build_synthetic_causal_lm(
     from transformers import AutoModelForCausalLM
 
     hf_cfg = model_spec.to_hf_config()
-    sig = inspect.signature(AutoModelForCausalLM.from_config)
     dtype_kw: dict[str, Any] = (
-        {"dtype": dtype} if "dtype" in sig.parameters else {"torch_dtype": dtype}
+        {"dtype": dtype} if hasattr(hf_cfg, "dtype") else {"torch_dtype": dtype}
     )
 
     try:

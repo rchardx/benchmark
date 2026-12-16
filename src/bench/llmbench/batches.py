@@ -72,7 +72,7 @@ def _plateau(rows: list[Row], stats: StatisticalRigorConfig) -> bool:
 
 def _execution(row: Row) -> tuple[bool, ...]:
     if isinstance(row, TrainRow):
-        return row.checkpointed, row.compiled, row.liger_enabled
+        return row.checkpointed, row.compiled, row.fp8_linear_compiled, row.liger_enabled
     return (row.cuda_graph_enabled,)
 
 
@@ -145,7 +145,11 @@ def run_batches[P: Point, R: Row](
     outcome = BatchSearch(
         target_batch=target, tested_batches=sorted(series), stop_reason="trial_limit"
     )
-    max_extra = 3
+    # Four doublings let a small decode preset reach B128. Keep training
+    # bounded by its higher activation and optimizer footprint.
+    max_extra = cfg.stages.l4_llm.adaptive_extra_trials or (
+        4 if isinstance(anchor, InferDecodePointSpec) else 3
+    )
     for trial in range(max_extra + 1):
         b = max(series)
         if series_oom:
@@ -178,7 +182,8 @@ def run_batches[P: Point, R: Row](
         )
         memory_limit = b * (budget - resident) // dynamic
         # Up to 2x per trial. Near the estimated knee take smaller verification steps.
-        candidate = min(limit, memory_limit, max(math.ceil(1.5 * b), min(target, 2 * b)))
+        growth = 2 * b if cfg.suite == "quick" else max(math.ceil(1.5 * b), min(target, 2 * b))
+        candidate = min(limit, memory_limit, growth)
         if candidate < math.ceil(b * 1.25):
             outcome.stop_reason = "batch_limit" if limit <= memory_limit else "memory_limit"
             break

@@ -241,6 +241,8 @@ class StatisticalRigorConfig(StrictModel):
     min_warmup_ms: float = Field(default=150.0, ge=0.0)
     min_measure_iters: int = Field(default=30, ge=3)
     max_measure_iters: int = Field(default=300, ge=3)
+    max_cold_gpu_iters: int | None = Field(default=None, ge=3)
+    repeat_noisy_cold_gpu: bool = False
     min_measure_ms: float = Field(default=350.0, ge=10.0)
     adaptive_cv_stop: bool = True
     target_cv_pct: float = Field(default=1.0, gt=0.0, le=25.0)
@@ -340,6 +342,8 @@ class InferDecodePointSpec(StrictModel):
 class L4StageConfig(StrictModel):
     enabled: bool = True
     adaptive_batch: bool = False
+    adaptive_extra_trials: int | None = Field(default=None, ge=1, le=9)
+    sweep_dp_sizes: bool = False
     run_training: bool = True
     run_inference: bool = True
     dp_modes: tuple[Literal["single_gpu", "ddp", "fsdp2"], ...] = ("single_gpu", "ddp", "fsdp2")
@@ -386,6 +390,8 @@ class WorkloadConfig(StrictModel):
     seed: int = 20260101
     use_liger_kernel: bool = True
     use_torch_compile: bool = False
+    compile_fp8_linear: bool = True
+    adamw_impl: Literal["single", "foreach", "fused"] = "single"
     telemetry_sampling_hz: int = Field(default=20, ge=1, le=200)
     offline_airgapped: bool = True
     vram_budget_fraction: float = Field(default=0.80, gt=0.10, le=0.95)

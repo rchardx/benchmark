@@ -18,14 +18,19 @@ def test_stability_dispatches_all_gpus_before_waiting(monkeypatch: pytest.Monkey
     torch.cuda.device_count.return_value = 2
     torch.cuda.mem_get_info.return_value = (2**30, 2**30)
     torch.randn.return_value.__mul__.return_value.shape = (2048, 2048)
-    sensor = MagicMock()
-    sensor.read_ecc_counts.return_value = (0, 0)
-    sensor.sample.return_value = (1500.0, None, None, None)
+    sensors = [MagicMock(spec=suite.DeviceSensor) for _ in l0.gpus]
+    sensors[0].read_sm_clock_mhz.side_effect = [1500.0, 1485.0]
+    sensors[0].read_power_watts.side_effect = [480.0, 500.0]
+    sensors[1].read_power_watts.side_effect = [560.0, 540.0]
+    sensors[0].read_temperatures.side_effect = [(68.0, None), (71.0, None)]
+    sensors[1].read_temperatures.side_effect = [(63.0, 77.0), (66.0, 80.0)]
+    sensors[0].read_ecc_counts.return_value = (0, 0)
+    sensors[1].read_ecc_counts.side_effect = [(4, 0), (6, 0)]
     clock = MagicMock()
     clock.perf_counter.side_effect = count(step=cfg.stages.l1_micro.stability.burn_duration_seconds)
     monkeypatch.setattr(suite, "time", clock)
     monkeypatch.setattr(suite, "torch", torch)
-    monkeypatch.setattr(suite, "_DeviceStabilitySensor", lambda i: sensor)
+    monkeypatch.setattr(suite, "DeviceSensor", lambda i: sensors[i])
 
     trace: list[tuple[str, int]] = []
 
@@ -60,4 +65,11 @@ def test_stability_dispatches_all_gpus_before_waiting(monkeypatch: pytest.Monkey
     step_flops = 4 * 2 * 2048**3 + 1e12
     assert result.sustained_tflops == round(2 * step_flops / 1e12 / result.duration_seconds, 2)
     assert result.straggler_max_over_median == 1.5
+    assert result.clock_droop_pct == 1.0
+    sensors[1].read_sm_clock_mhz.assert_not_called()
+    assert result.mean_power_watts == 520.0
+    assert result.max_power_watts == 560.0
+    assert result.max_temp_c == 71.0
+    assert result.max_mem_temp_c == 80.0
+    assert result.ecc_new_corrected == 2
     assert [a.code for a in anomalies] == ["GPU_MULTI_RANK_STRAGGLER"]

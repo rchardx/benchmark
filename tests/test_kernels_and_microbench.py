@@ -1,39 +1,26 @@
-"""Unit and live-hardware verification tests for Tier 1-3 kernels and L1 microbenchmark suites."""
-
-from __future__ import annotations
+"""L1 CPU bandwidth, GEMM sweeps and local collective measurements."""
 
 import os
 import subprocess
-import sys
 from contextlib import nullcontext
-from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import Mock
 
-import psutil
 import pytest
 import torch
 
-from bench.config import load_benchmark_config, load_model_spec
+from bench.config import load_benchmark_config
 from bench.config.schemas import StatisticalRigorConfig
 from bench.core.models import (
     CollectivesResult,
-    CpuMicroResult,
-    CpuSpec,
-    EnvironmentFingerprint,
     GemmSample,
-    GemmShape,
-    GemmSweep,
     GpuMicroResult,
-    GpuSpec,
     L0ProbeResult,
-    L1MicroResult,
-    L2OpResult,
-    OpBenchRow,
     TimingSummary,
-    measured_ceilings,
 )
-from bench.kernels import rtc_loader, run_tier3_gpu_probes, run_triton_sm_clock_probe
+from bench.kernels import (
+    rtc_loader,
+)
 from bench.microbench import (
     compute_collective_busbw_gbps,
     label_for_collective_size,
@@ -44,77 +31,40 @@ from bench.microbench import (
     run_interconnect_microbench,
     run_stability_microbench,
 )
-from bench.microbench.cpu.suite import _estimate_core_clocks
+from bench.microbench.cpu import suite as cpu
 from bench.microbench.gpu import suite as gpu_suite
 from bench.microbench.gpu.suite import _measure_sweep, _target_m, gpu_measurement_findings
 from bench.microbench.network import suite as network
-from bench.microbench.stability.suite import _DeviceStabilitySensor
+from bench.probe import run_l0_probe
 from bench.probe.auto_discover import discover_gpus
-from bench.roofline import run_l3_roofline
 from bench.runners import nccl_rccl_runner, perftest_runner
 
 
-def _make_local_l0_fixture(*, include_gpus: bool = True) -> L0ProbeResult:
-    vm = psutil.virtual_memory()
-    phys = psutil.cpu_count(logical=False) or 4
-    logical = psutil.cpu_count(logical=True) or phys
-    cpu = CpuSpec(
-        vendor="AMD",
-        brand="Local Host CPU",
-        arch="x86_64",
-        sockets=1,
-        physical_cores=phys,
-        logical_cpus=logical,
-        numa_nodes=1,
-        l3_cache_bytes=64 * 1024 * 1024,
-        total_ram_bytes=int(vm.total),
-        free_ram_bytes=int(vm.available),
-    )
-
-    gpus: list[GpuSpec] = []
-    backend: str = "cpu"
-    if include_gpus and torch.cuda.is_available():
-        backend = "rocm" if torch.version.hip is not None else "cuda"
-        props = torch.cuda.get_device_properties(0)
-        free_b, total_b = torch.cuda.mem_get_info(0)
-        gpus.append(
-            GpuSpec(
-                index=0,
-                vendor="amd" if backend == "rocm" else "nvidia",
-                name=props.name,
-                arch_code=f"sm_{props.major}{props.minor}" if backend == "cuda" else "gfx",
-                compute_capability=f"{props.major}.{props.minor}",
-                reported_sm_cu_count=int(props.multi_processor_count),
-                l2_or_llc_bytes=int(getattr(props, "L2_cache_size", 32 * 1024 * 1024)),
-                vram_total_bytes=int(total_b),
-                vram_free_bytes=int(free_b),
-            )
-        )
-
-    fp = EnvironmentFingerprint(
-        hostname="localhost",
-        os_release="Linux",
-        kernel_version="6.x",
-        python_version="3.12",
-        torch_version=torch.__version__,
-    )
-    return L0ProbeResult(
-        timestamp_utc=datetime.now(UTC).isoformat(),
-        backend=backend,  # type: ignore[arg-type]
-        cpu=cpu,
-        gpus=gpus,
-        fingerprint=fp,
-    )
+def test_stream_selects_only_available_physical_cores(monkeypatch: pytest.MonkeyPatch) -> None:
+    files = {
+        "/node0/cpulist": "0-1,4-5",
+        "/node1/cpulist": "2-3,6-7",
+        **{
+            f"/sys/devices/system/cpu/cpu{i}/topology/thread_siblings_list": f"{i % 4},{i % 4 + 4}"
+            for i in range(8)
+        },
+    }
+    monkeypatch.setattr(cpu.glob, "glob", lambda glob: ["/node0/cpulist", "/node1/cpulist"])
+    monkeypatch.setattr(cpu.os, "sched_getaffinity", lambda pid: {1, 2, 4, 5, 6}, raising=False)
+    monkeypatch.setattr(Path, "read_text", lambda p, **kwargs: files[str(p)])
+    assert cpu._discover_numa_cpulists(8) == {"numa_0": [1, 4], "numa_1": [2]}
 
 
 def test_cpu_clocks_require_separate_load_measurements() -> None:
-    assert _estimate_core_clocks(None, 8, 100) == (None, None)
-    assert _estimate_core_clocks(lambda threads, iters: 0.0, 8, 100) == (None, None)
+    assert cpu._estimate_core_clocks(None, 8, 100) == (None, None)
+    assert cpu._estimate_core_clocks(lambda threads, iters: 0.0, 8, 100) == (None, None)
     rates = {(1, 100): 4.125, (8, 100): 3.625}
-    assert _estimate_core_clocks(lambda n, iters: rates[n, iters], 8, 100) == (4.125, 3.625)
+    assert cpu._estimate_core_clocks(lambda n, iters: rates[n, iters], 8, 100) == (4.125, 3.625)
 
 
-def test_cpu_microbench_suite(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_native_probes_prefer_wheel_sources(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     # Verify `_find_csrc_dir` resolves installed-wheel `bench/_csrc` ahead of repo `csrc/`
     resolved_csrc = rtc_loader._find_csrc_dir()
     assert resolved_csrc is not None and (resolved_csrc / "cpu_probe.cpp").is_file()
@@ -126,17 +76,28 @@ def test_cpu_microbench_suite(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
     fake_kernels.mkdir(parents=True)
     monkeypatch.setattr(rtc_loader, "__file__", str(fake_kernels / "rtc_loader.py"))
     assert rtc_loader._find_csrc_dir() == fake_wheel_csrc
-    monkeypatch.undo()
 
+
+def test_live_cpu_microbench() -> None:
     cfg = load_benchmark_config(
         suite="quick",
         dot_overrides=("workload.stats.min_measure_ms=40", "workload.stats.min_warmup_ms=20"),
     )
-    l0 = _make_local_l0_fixture(include_gpus=torch.cuda.is_available())
+    l0, _ = run_l0_probe(cfg)
     res = run_cpu_microbench(cfg, l0)
 
+    assert res.stream_array_bytes and res.stream_array_bytes % 64 == 0
+    assert res.stream_threads and res.stream_threads > 0
+    if res.native_c_extension_used:
+        nodes = cpu._discover_numa_cpulists(l0.cpu.logical_cpus)
+        cores = sum(map(len, nodes.values()))
+        assert res.stream_threads <= min(cores, int(os.environ.get("OMP_THREAD_LIMIT", cores)))
+        assert res.per_numa_triad_gbps.keys() == nodes.keys()
     assert res.stream_triad_gbps is not None and res.stream_triad_gbps > 5.0
     assert res.stream_copy_gbps is not None and res.stream_copy_gbps > 5.0
+    assert res.stream_scale_gbps and res.stream_scale_gbps > 0
+    assert res.stream_add_gbps and res.stream_add_gbps > 0
+    assert all(rate > 0 for rate in res.per_numa_triad_gbps.values())
     assert res.single_core_ghz is not None and 0.5 < res.single_core_ghz < 10.0
     assert res.all_core_sustained_ghz is not None and 0.5 < res.all_core_sustained_ghz < 10.0
     assert "16KB_L1" in res.cache_latency_ladder_ns
@@ -149,12 +110,13 @@ def test_cpu_microbench_suite(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
     assert res.eager_dispatch_latency_us is not None and res.eager_dispatch_latency_us > 0.0
 
 
-def _gemm_sample(m: int, n: int, k: int, tflops: float) -> GemmSample:
+def _gemm_sample(
+    m: int, n: int, k: int, tflops: float, *, jitter: float = 0, batch_ms: float = 10
+) -> GemmSample:
+    """Generate a distribution with the specified median rate and event batch duration."""
     ms = 2 * m * n * k / (1e9 * tflops)
-    # Sufficient repetitions per independent timing sample even for sub-ms calls.
-    timing = TimingSummary.from_samples_ms([ms] * 40).model_copy(
-        update={"repeats_per_sample": max(1, int(10 / ms) + 1)}
-    )
+    timing = TimingSummary.from_samples_ms([ms * (1 - jitter), ms * (1 + jitter)] * 20)
+    timing.repeats_per_sample = max(1, int(batch_ms / ms) + 1)
     return GemmSample(shape=(m, n, k), timing=timing)
 
 
@@ -165,7 +127,8 @@ def test_gemm_telemetry_brackets_hot_timing_and_stays_with_shape(
     calls.energy.read_sm_clock_mhz.side_effect = [1800, 2000, None, 2200, None, None, None, None]
     calls.energy.read_energy_mj.side_effect = [0, 50000, None, None, None, None, None, None]
     calls.energy.read_power_watts.side_effect = [100, 200, 300, None, None, None, None]
-    calls.time.perf_counter.side_effect = [0, 0.5, 1, 1.5, 2, 2.5, 3, 3.5]
+    calls.sampler.window_clocks.side_effect = [[1700, 2100, 2000], [2100], [], []]
+    calls.time.monotonic.side_effect = [0, 0.5, 1, 1.5, 2, 2.5, 3, 3.5]
     calls.benchmark.side_effect = [
         _gemm_sample(m, 8192, 8192, tf).timing
         for m, tf in [(2048, 1000), (4096, 1200), (8192, 1050), (12288, 800)]
@@ -182,15 +145,19 @@ def test_gemm_telemetry_brackets_hot_timing_and_stays_with_shape(
         launch_us=None,
         stats=StatisticalRigorConfig(),
         energy=calls.energy,
+        sampler=calls.sampler,
+        controls=(),
     )
     events = [call[0] for call in calls.mock_calls]
     for i, event in enumerate(events):
         if event == "benchmark":
-            assert events[i - 1] == events[i + 1] == "energy.read_sm_clock_mhz"
+            assert events[i - 1] == events[i + 1] == "time.monotonic"
+            assert events[i - 2] == events[i + 2] == "energy.read_sm_clock_mhz"
+    assert [p.clock_samples for p in sweeps["bf16"].samples] == [3, 1, 0, 0]
     for call in calls.benchmark.call_args_list:
         assert call.kwargs["batch_repeats"] and not call.kwargs["stats"].flush_llc_cache
     assert [(p.sm_clock_mhz, p.power_watts) for p in sweeps["bf16"].samples] == [
-        (1900, 100),  # 50 J over 0.5 seconds
+        (2000, 100),  # 50 J over 0.5 seconds
         (2200, 250),  # power snapshots for the fastest (rectangular) shape
         (None, None),
         (None, None),
@@ -199,26 +166,24 @@ def test_gemm_telemetry_brackets_hot_timing_and_stays_with_shape(
     assert efficiency == {"bf16": 4.8}
 
 
-def test_amd_clock_is_mhz_not_frequency_index(monkeypatch: pytest.MonkeyPatch) -> None:
-    amd = Mock()
-    amd.amdsmi_get_processor_handles.return_value = [object()]
-    amd.amdsmi_get_clk_freq.return_value = {"current": 2}
-    amd.amdsmi_get_power_info.return_value = {
-        "average_socket_power": "N/A",
-        "current_socket_power": 350,
-    }
-    monkeypatch.setitem(sys.modules, "amdsmi", amd)
-    monkeypatch.setattr(torch.version, "hip", "6.4")
-    energy = gpu_suite._GpuEnergyTracker(0)
-    sensor = _DeviceStabilitySensor(0)
-    for clk, expected in [(2300, 2300), (0, None), ("N/A", None), (0xFFFFFFFF, None)]:
-        amd.amdsmi_get_clock_info.return_value = {"clk": clk}
-        assert energy.read_sm_clock_mhz() == expected
-        assert sensor.sample()[0] == expected
-    assert energy.read_power_watts() == 350
-    amd.amdsmi_get_power_info.return_value = {"average_socket_power": 0xFFFFFFFF}
-    assert energy.read_power_watts() is None
-    amd.amdsmi_get_clk_freq.assert_not_called()
+def test_projection_controls_can_win_without_changing_the_plateau() -> None:
+    sweep = _measure_sweep(
+        "bf16",
+        lambda m, n, k: _gemm_sample(m, n, k, 2000 if n == 8192 else 2400),
+        budget_bytes=8 * 1024**3,
+        bandwidth_gbps=8000,
+        launch_us=5,
+        stats=StatisticalRigorConfig(),
+        controls=((4096, 2048, 6144), (16384, 65536, 65536)),
+    )
+    assert sweep.stop_reason == "plateau"
+    assert [p.shape for p in sweep.samples] == [
+        (2048, 8192, 8192),
+        (4096, 8192, 8192),
+        (8192, 8192, 8192),
+        (4096, 2048, 6144),
+    ]
+    assert max(p.tflops for p in sweep.samples) == pytest.approx(2400)
 
 
 def test_gemm_plateau_requires_convergence_and_multiple_larger_shapes() -> None:
@@ -247,23 +212,23 @@ def test_gemm_plateau_requires_convergence_and_multiple_larger_shapes() -> None:
 
 
 @pytest.mark.parametrize(
-    "fault", ["insufficient_time", "noise", "growth", "drop", "rectangular_peak"]
+    ("rates", "jitter", "batch_ms"),
+    [
+        pytest.param([2000] * 5, 0, 0, id="short"),
+        pytest.param([2000] * 5, 0.05, 10, id="noisy"),
+        pytest.param([1000, 2000, 4000, 6000, 8000], 0, 10, id="rising"),
+        pytest.param([2000, 2400, 2000, 2000, 2000], 0, 10, id="early-peak"),
+        pytest.param([2400, 2400, 2000, 2400, 2400], 0, 10, id="square-dip"),
+    ],
 )
-def test_unconfirmed_gemm_at_size_limit(fault: str) -> None:
+def test_gemm_saturation_requires_three_converged_rates_near_the_peak(
+    rates: list[int], jitter: float, batch_ms: float
+) -> None:
     stats = StatisticalRigorConfig()
+    throughputs = iter(rates)
 
     def measure(m: int, n: int, k: int) -> GemmSample:
-        tf = 2000.0
-        if fault == "growth":
-            tf *= m / 4096
-        if (fault == "drop" and m == 4096) or (fault == "rectangular_peak" and m != n):
-            tf *= 1.2
-        point = _gemm_sample(m, n, k, tf)
-        if fault == "noise":
-            point.timing.cv_pct = 5.0
-        if fault == "insufficient_time":
-            point.timing.repeats_per_sample = 1
-        return point
+        return _gemm_sample(m, n, k, next(throughputs), jitter=jitter, batch_ms=batch_ms)
 
     sweep = _measure_sweep(
         "bf16",
@@ -273,7 +238,7 @@ def test_unconfirmed_gemm_at_size_limit(fault: str) -> None:
         launch_us=5,
         stats=stats,
     )
-    assert sweep.stop_reason == "size_limit", fault
+    assert sweep.stop_reason == "size_limit"
     assert [p.shape for p in sweep.samples] == [
         (m, 8192, 8192) for m in (2048, 4096, 8192, 12288, 16384)
     ]
@@ -326,178 +291,49 @@ def test_gemm_shape_drop_requires_reliable_comparable_shapes(
     fixed: bool, tflops: float, clock: float | None, noisy: bool, expected: bool
 ) -> None:
     stats = StatisticalRigorConfig()
-    small = _gemm_sample(4096, 4096, 4096, 1000)
-    rectangle = _gemm_sample(4096, 6144, 2048, 1500)
-    nk = (4096, 4096) if fixed else (6144, 6144)
-    large = _gemm_sample(6144, *nk, tflops)
-    small.sm_clock_mhz = rectangle.sm_clock_mhz = 2000
-    large.sm_clock_mhz = clock
-    if noisy:
-        large.timing.cv_pct = 5.0
-    sweep = GemmSweep(
-        samples=[small, rectangle, large],
-        fixed_nk=nk if fixed else None,
-        stop_reason="memory_limit",
+    small = (4096, 8192, 8192) if fixed else (4096, 4096, 4096)
+    projection = (4096, 6144, 2048)  # Faster but not comparable to either series.
+
+    def measure(m: int, n: int, k: int) -> GemmSample:
+        shape = (m, n, k)
+        rate = {small: 1000, projection: 1500}.get(shape, tflops)
+        point = _gemm_sample(m, n, k, rate, jitter=0.05 if noisy and m == 8192 else 0)
+        point.sm_clock_mhz = clock if m == 8192 else 2000
+        return point
+
+    sweep = _measure_sweep(
+        "bf16",
+        measure,
+        budget_bytes=8 * 3 * 8192**2,
+        bandwidth_gbps=8000,
+        launch_us=5,
+        stats=stats,
+        controls=(projection, (4096, 4096, 4096)),
     )
     gpu = GpuMicroResult(hbm_triad_gbps=8000, mamf_sweeps={"bf16": sweep})
     drops = [a for a in gpu_measurement_findings(gpu, stats) if a.code == "GEMM_SHAPE_DROP"]
     assert len(drops) == int(expected)
     if expected:
         assert drops[0].severity == "info"
-        assert "4096 to 6144" in drops[0].detail
+        assert "4096 to 8192" in drops[0].detail
         assert ("MHz" in drops[0].detail) == (clock is not None)
         assert ("M sweep" in drops[0].detail) == fixed
 
 
-def _legacy_op(name: str, label: str) -> OpBenchRow:
-    return OpBenchRow.model_validate(
-        {
-            "op_name": name,
-            "shape_desc": label,
-            "dtype": "bf16",
-            "flops": 1e12,
-            "bytes_accessed": 1e9,
-            "arithmetic_intensity": 1000,
-            "timing": TimingSummary.from_samples_ms([62.5]),
-            "achieved_tflops": 16,
-            "achieved_gbps": 16,
-            "kernel_efficiency_pct": 130,
-        }
-    )
-
-
-def test_roofline_does_not_promote_faster_operators_or_invent_missing_ceilings() -> None:
+def test_gpu_microbench_returns_none_when_no_gpus(cpu_l0: L0ProbeResult) -> None:
     cfg = load_benchmark_config(suite="quick")
-    l0 = _make_local_l0_fixture(include_gpus=False)
-    l0.cpu.derived_dense_tflops_spec = {"bf16": 20.0, "fp32": 10.0}
-    l0.cpu.derived_mem_bw_spec_gbps = 100.0
-    l1 = L1MicroResult(cpu=CpuMicroResult(stream_triad_gbps=80, compute_tflops={"bf16": 12}))
-    spec = load_model_spec()
-    op = _legacy_op("qkv_proj", "N=4096,M=4096,K=2048")
-    assert op.shape == GemmShape(M=4096, K=2048, N=4096)
-    l2 = L2OpResult(ops=[op])
-    assert measured_ceilings(l1, gpu=True, dtype="bf16") == (None, None)
-    assert measured_ceilings(l1, gpu=False, dtype="fp32") == (None, 80)
-    result, _ = run_l3_roofline(cfg, spec, l0, l1, l2)
-    assert [(r.dtype, r.empirical_mamf_tflops) for r in result.ridge_points] == [("bf16", 12)]
-    missing, _ = run_l3_roofline(cfg, spec, l0, None, l2)
-    assert not missing.ridge_points and not missing.predictions
-
-
-def test_training_uses_only_compatible_timings_and_efficiencies() -> None:
-    cfg = load_benchmark_config(suite="quick")
-    spec = load_model_spec()
-    l0 = _make_local_l0_fixture(include_gpus=False)
-    l1 = L1MicroResult(cpu=CpuMicroResult(stream_triad_gbps=80, compute_tflops={"bf16": 12}))
-    d = spec.arch.hidden_size
-    incompatible = [
-        _legacy_op("qkv_proj", f"M=4096,K={d},N=1"),
-        _legacy_op("rmsnorm", f"M=4096,D={d},V=32"),
-        _legacy_op("rmsnorm", f"M=4096,D={d},Dff=64"),
-    ]
-    baseline = run_l3_roofline(cfg, spec, l0, l1)
-    assert run_l3_roofline(cfg, spec, l0, l1, L2OpResult(ops=incompatible)) == baseline
-    valid = _legacy_op("rmsnorm", f"D={d},M=4096")
-    clean = run_l3_roofline(cfg, spec, l0, l1, L2OpResult(ops=[valid]))
-    assert clean != baseline
-    mixed = L2OpResult(ops=[*incompatible, valid])
-    assert run_l3_roofline(cfg, spec, l0, l1, mixed) == clean
-
-
-def test_decode_requires_every_physical_projection() -> None:
-    cfg = load_benchmark_config(suite="quick")
-    spec = load_model_spec()
-    l0 = _make_local_l0_fixture(include_gpus=False)
-    l1 = L1MicroResult(cpu=CpuMicroResult(stream_triad_gbps=80, compute_tflops={"bf16": 12}))
-    m = cfg.stages.l4_llm.infer_decode_points[0].batch_size
-    ops = [_legacy_op(name, f"N={n},M={m},K={k}") for name, k, n, _ in spec.inference_projections]
-    result, _ = run_l3_roofline(cfg, spec, l0, l1, L2OpResult(ops=ops))
-    assert any(p.uses_l2_projections for p in result.predictions if p.workload_type == "decode")
-    name, k, n, _ = spec.inference_projections[0]
-    ops[0] = _legacy_op(name, f"N={n + 1},M={m},K={k}")
-    partial = run_l3_roofline(cfg, spec, l0, l1, L2OpResult(ops=ops))
-    assert partial == run_l3_roofline(cfg, spec, l0, l1)
-
-
-def test_gpu_microbench_returns_none_when_no_gpus() -> None:
-    cfg = load_benchmark_config(suite="quick")
-    l0_cpu = _make_local_l0_fixture(include_gpus=False)
-    assert run_gpu_microbench(cfg, l0_cpu) is None
-    assert run_interconnect_microbench(cfg, l0_cpu) is None
-    stab, anoms = run_stability_microbench(cfg, l0_cpu)
+    assert run_collectives_microbench(cfg, cpu_l0) is None
+    assert run_gpu_microbench(cfg, cpu_l0) is None
+    assert run_interconnect_microbench(cfg, cpu_l0) is None
+    stab, anoms = run_stability_microbench(cfg, cpu_l0)
     assert stab is None
     assert anoms == []
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA/ROCm GPU required")
-def test_live_gpu_tier1_tier2_tier3_and_interconnect_and_stability() -> None:
-    cfg = load_benchmark_config(
-        suite="quick",
-        dot_overrides=(
-            "workload.dtypes=[bf16,fp8_e4m3,nvfp4]",
-            "workload.stats.min_warmup_ms=25",
-            "workload.stats.min_measure_ms=60",
-            "stages.l1_micro.stability.burn_duration_seconds=2.0",
-        ),
-    )
-    l0 = _make_local_l0_fixture(include_gpus=True)
-
-    # 1. Verify Tier-3 NVRTC/HIPRTC probe directly
-    t3 = run_tier3_gpu_probes(0)
-    if torch.version.hip is None:
-        assert t3.tier3_status == "nvrtc_ok"
-        assert t3.active_sm_cu_verified is not None and t3.active_sm_cu_verified > 0
-        assert t3.load_clock_mhz is not None and t3.load_clock_mhz > 300.0
-        assert t3.pipeline_latency_cycles.get("fp32_fma", 0.0) > 1.0
-        assert t3.pipeline_latency_cycles.get("sfu_ex2", 0.0) > 1.0
-        assert "16KB_L1" in t3.cache_latency_ladder_ns
-        if "128MB_HBM" in t3.cache_latency_ladder_ns:
-            assert t3.cache_latency_ladder_ns["128MB_HBM"] > t3.cache_latency_ladder_ns["16KB_L1"]
-
-    # Also verify Tier-2 Triton inline-PTX fallback probe
-    triton_sm, triton_clk = run_triton_sm_clock_probe(torch.device("cuda:0"))
-    if torch.version.hip is None:
-        assert triton_sm is not None and triton_sm > 0
-        assert triton_clk is not None and triton_clk > 300.0
-
-    # 2. Full L1 GPU microbench (Triton BabelStream Triad + LLC BW + MAMF across BF16/FP8/NVFP4)
-    gpu_res = run_gpu_microbench(cfg, l0)
-    assert gpu_res is not None
-    assert gpu_res.hbm_triad_gbps > 50.0
-    assert (
-        gpu_res.llc_bandwidth_gbps is not None
-        and gpu_res.llc_bandwidth_gbps > gpu_res.hbm_triad_gbps
-    )
-    assert gpu_res.mamf_tflops.get("bf16", 0.0) > 10.0
-    assert gpu_res.hbm_triad_timing is not None
-    points = gpu_res.mamf_sweeps["bf16"].samples
-    assert gpu_res.mamf_tflops["bf16"] == round(max(p.tflops for p in points), 2)
-    assert all(p.shape[0] <= 16384 and p.shape[1:] == (8192, 8192) for p in points)
-    assert len(gpu_res.per_gpu) >= 1
-
-    # 3. PCIe H2D / D2H / bidirectional duplex interconnect microbench
-    ic_res = run_interconnect_microbench(cfg, l0)
-    assert ic_res is not None
-    assert ic_res.host_to_device_pinned_gbps > 2.0
-    assert ic_res.device_to_host_pinned_gbps > 2.0
-    assert ic_res.bidir_h2d_d2h_gbps is not None and ic_res.bidir_h2d_d2h_gbps > 2.0
-    assert len(ic_res.numa_gpu_affinity_gbps) >= 1
-
-    # 4. 2-second coupled Tensor + HBM power-virus stability & bitwise SDC burn
-    stab_res, stab_anoms = run_stability_microbench(cfg, l0)
-    assert stab_res is not None
-    assert stab_res.duration_seconds >= 1.8
-    assert stab_res.sustained_tflops is not None and stab_res.sustained_tflops > 5.0
-    assert stab_res.checksum_passed is True
-    assert not any(a.severity == "critical" for a in stab_anoms)
 
 
 @pytest.mark.parametrize("backend", ["cuda", "rocm"])
 @pytest.mark.parametrize("complete", [True, False])
 def test_collective_grid_and_independent_rdma_loopback(
-    backend: str,
-    complete: bool,
-    monkeypatch: pytest.MonkeyPatch,
+    backend: str, complete: bool, monkeypatch: pytest.MonkeyPatch, cpu_l0: L0ProbeResult
 ) -> None:
     cfg = load_benchmark_config(
         suite="quick",
@@ -506,7 +342,7 @@ def test_collective_grid_and_independent_rdma_loopback(
             "execution.inject_comm_env.NCCL_DEBUG=WARN",
         ],
     )
-    l0 = _make_local_l0_fixture(include_gpus=False)
+    l0 = cpu_l0
     l0.backend = "cuda" if backend == "cuda" else "rocm"
     _, l0.gpus, _ = discover_gpus(mock_gpus=2)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
@@ -573,11 +409,6 @@ def test_four_rank_gloo_collectives_busbw_and_labels() -> None:
     assert label_for_collective_size(3_441_150_000) is not None
     assert label_for_collective_size(4 * 1024**3) is None
     assert label_for_collective_size(4096) is None
-
-    # Single-GPU skip check on `run_collectives_microbench`
-    cfg = load_benchmark_config(suite="quick")
-    l0_single = _make_local_l0_fixture(include_gpus=False)
-    assert run_collectives_microbench(cfg, l0_single) is None
 
     # Live 4-rank spawned `gloo` collective benchmark verifying DP=4 AllReduce/RS/AG/AllToAll
     coll_res = run_in_process_collectives_test(

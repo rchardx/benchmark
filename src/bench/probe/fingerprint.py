@@ -215,7 +215,12 @@ def _infer_p2p_fabric_type(backend: BackendName, gpus: Sequence[GpuSpec]) -> str
 
             nvml_err = getattr(pynvml, "NVMLError", RuntimeError)
             pynvml.nvmlInit()
-            h0 = pynvml.nvmlDeviceGetHandleByIndex(0)
+            if not gpus[0].uuid:
+                return "pcie_or_nvlink"
+            try:
+                h0 = pynvml.nvmlDeviceGetHandleByUUID(gpus[0].uuid)
+            except nvml_err:
+                return "pcie_or_nvlink"
             for link in range(18):
                 try:
                     if pynvml.nvmlDeviceGetNvLinkState(h0, link):

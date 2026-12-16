@@ -53,6 +53,7 @@ def _local_worker(
     dist.init_process_group(
         backend=backend,
         init_method=f"tcp://127.0.0.1:{port}",
+        device_id=device if device.type == "cuda" else None,
         rank=rank,
         world_size=world_size,
     )

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 import pytest
 import torch
 
@@ -44,8 +46,6 @@ def memory(monkeypatch: pytest.MonkeyPatch) -> dict[str, int]:
 def test_targets_respect_fixed_context_and_measured_dtype() -> None:
     spec = load_model_spec()
     l1 = _l1()
-    assert not load_benchmark_config(suite="quick").stages.l4_llm.adaptive_batch
-    assert load_benchmark_config(suite="standard").stages.l4_llm.adaptive_batch
     short = _target_batch(InferDecodePointSpec(context_len=1024), spec, "bf16", l1)
     long = _target_batch(InferDecodePointSpec(context_len=8192), spec, "bf16", l1)
     assert short is not None and long is not None and short > long
@@ -71,16 +71,18 @@ def test_training_sweep_preserves_fixed_points_and_never_scales_ga(
             return None
         tokens = p.micro_batch_size * p.seq_len * p.grad_accum_steps
         memory["peak"] = 4 + p.micro_batch_size
+        step_ms = 20.0 * p.micro_batch_size * p.grad_accum_steps
+        rate = tokens * 1000 / step_ms
         return TrainRow(
             dtype="bf16",
             **p.model_dump(),
             tokens_per_step_per_gpu=tokens,
             global_tokens_per_step=tokens,
-            flops_per_step_per_gpu=1e12,
-            timing=TimingSummary.from_samples_ms([20.0 * p.micro_batch_size] * 30),
-            time_per_micro_step_ms=20,
-            tokens_per_sec_per_gpu=204800,
-            tokens_per_sec_node=204800,
+            flops_per_step_per_gpu=10e9 * step_ms,
+            timing=TimingSummary.from_samples_ms([step_ms] * 30),
+            time_per_micro_step_ms=step_ms / p.grad_accum_steps,
+            tokens_per_sec_per_gpu=rate,
+            tokens_per_sec_node=rate,
             achieved_tflops_per_gpu=10,
         )
 
@@ -106,59 +108,42 @@ def test_training_sweep_preserves_fixed_points_and_never_scales_ga(
     assert finding.severity == "warning" and rows[-1].regime_key in finding.detail
 
 
-@pytest.mark.parametrize(
-    ("case", "reason", "count"),
-    [
-        ("memory", "memory_limit", 1),
-        ("missing", "missing_baseline", 1),
-        ("slow", "time_limit", 1),
-        ("oom", "out_of_memory", 1),
-        ("graph", "execution_changed", 2),
-        ("drop", "throughput_drop", 2),
-        ("growing", "trial_limit", 4),
-        ("noisy", "trial_limit", 4),
-        ("short", "trial_limit", 4),
-        ("cap", "batch_limit", 1),
-    ],
-)
-def test_decode_limits_and_inconclusive_evidence(
-    memory: dict[str, int], case: str, reason: str, count: int
-) -> None:
-    cfg = load_benchmark_config(suite="standard")
-    anchor = InferDecodePointSpec(batch_size=512 if case == "cap" else 64, context_len=4096)
+def _decode_series(
+    *,
+    suite: str = "standard",
+    batch: int = 64,
+    overrides: tuple[str, ...] = (),
+    latency_ms: Callable[[int], float] = lambda _: 20.0,
+    jitter: float = 0,
+    graph_on_growth: bool = True,
+    fail_on_growth: bool = False,
+    l1: L1MicroResult | None,
+) -> list[InferRow]:
+    cfg = load_benchmark_config(suite=suite, dot_overrides=overrides)
+    anchor = InferDecodePointSpec(batch_size=batch, context_len=4096)
 
-    def measure(p: InferDecodePointSpec, extra: bool) -> InferRow:
-        assert (p.context_len, p.gen_tokens) == (4096, 32)
-        if case == "oom" and extra:
+    def measure(point: InferDecodePointSpec, extra: bool) -> InferRow:
+        assert (point.context_len, point.gen_tokens) == (4096, 32)
+        if fail_on_growth and extra:
             raise torch.cuda.OutOfMemoryError
-        if case == "memory":
-            memory["free"] = 2
-        tok_s = 1000.0
-        if case == "drop" and extra:
-            tok_s *= 0.5
-        if case == "growing":
-            tok_s *= p.batch_size
-        timing = TimingSummary.from_samples_ms([20.0] * 30)
-        if case == "slow":
-            timing = TimingSummary.from_samples_ms([3000.0] * 30)
-        if case == "noisy":
-            timing.cv_pct = 10
-        if case == "short":
-            timing = TimingSummary.from_samples_ms([0.1] * 30)
+        ms = latency_ms(point.batch_size)
+        timing = TimingSummary.from_samples_ms([ms * (1 - jitter), ms * (1 + jitter)] * 15)
+        per_user = 1000 / timing.p50_ms
+        rate = point.batch_size * per_user
         return InferRow(
             phase="decode",
             dtype="bf16",
             kv_dtype="bf16",
-            batch_size=p.batch_size,
-            seq_or_context_len=p.context_len,
-            gen_tokens=32,
+            batch_size=point.batch_size,
+            seq_or_context_len=point.context_len,
+            gen_tokens=point.gen_tokens,
             kv_cache_gb_per_gpu=1,
             model_weights_gb_per_gpu=3.4,
             timing=timing,
-            cuda_graph_enabled=not (case == "graph" and extra),
-            tokens_per_sec_per_gpu=tok_s,
-            tokens_per_sec_per_user=tok_s / p.batch_size,
-            tokens_per_sec_node=tok_s,
+            cuda_graph_enabled=not extra or graph_on_growth,
+            tokens_per_sec_per_gpu=rate,
+            tokens_per_sec_per_user=per_user,
+            tokens_per_sec_node=rate,
         )
 
     rows = run_batches(
@@ -168,14 +153,95 @@ def test_decode_limits_and_inconclusive_evidence(
         spec=load_model_spec(),
         dtype="bf16",
         device=torch.device("cuda"),
-        l1=None if case == "missing" else _l1(),
+        l1=l1,
     )
-    assert len(rows) == count
-    assert not rows[0].adaptive and all(r.adaptive for r in rows[1:])
+    assert not rows[0].adaptive and all(row.adaptive for row in rows[1:])
+    assert all(row.batch_search is None for row in rows[:-1])
     search = rows[-1].batch_search
-    assert search is not None and search.stop_reason == reason
-    assert search.tested_batches == [r.batch_size for r in rows]
+    assert search and search.tested_batches == [row.batch_size for row in rows]
     assert all(
         a < b <= 2 * a
         for a, b in zip(search.tested_batches, search.tested_batches[1:], strict=False)
     )
+    return rows
+
+
+@pytest.mark.usefixtures("memory")
+@pytest.mark.parametrize(
+    ("suite", "overrides", "batches", "reason"),
+    [
+        ("quick", (), [8, 16, 32, 64, 128], "trial_limit"),
+        (
+            "quick",
+            ("stages.l4_llm.adaptive_extra_trials=7",),
+            [8, 16, 32, 64, 128, 256, 512],
+            "batch_limit",
+        ),
+        ("standard", (), [8, 16, 32, 64, 96], "trial_limit"),
+    ],
+)
+def test_decode_growth_is_bounded_by_trials_and_context(
+    suite: str, overrides: tuple[str, ...], batches: list[int], reason: str
+) -> None:
+    rows = _decode_series(suite=suite, batch=8, overrides=overrides, l1=_l1())
+    assert [r.batch_size for r in rows] == batches
+    search = rows[-1].batch_search
+    assert search and search.stop_reason == reason
+
+
+@pytest.mark.usefixtures("memory")
+@pytest.mark.parametrize(
+    ("ms_per_request", "jitter", "graph", "reason", "count"),
+    [
+        (0.25, 0, True, "plateau", 3),
+        (0.25, 0.1, True, "trial_limit", 5),
+        (0.001, 0, True, "trial_limit", 5),
+        (0.25, 0, False, "execution_changed", 2),
+    ],
+)
+def test_flat_decode_requires_stable_comparable_measurements(
+    ms_per_request: float, jitter: float, graph: bool, reason: str, count: int
+) -> None:
+    rows = _decode_series(
+        latency_ms=lambda b: b * ms_per_request, jitter=jitter, graph_on_growth=graph, l1=_l1()
+    )
+    assert len(rows) == count
+    assert all(
+        r.tokens_per_sec_per_gpu == pytest.approx(rows[0].tokens_per_sec_per_gpu) for r in rows
+    )
+    search = rows[-1].batch_search
+    assert search and search.stop_reason == reason
+
+
+@pytest.mark.usefixtures("memory")
+def test_declining_throughput_retains_the_last_measurement() -> None:
+    rows = _decode_series(latency_ms=lambda b: b * b / 128, l1=_l1())
+    first, last = rows
+    assert first.tokens_per_sec_per_gpu > last.tokens_per_sec_per_gpu
+    assert last.batch_search and last.batch_search.stop_reason == "throughput_drop"
+
+
+@pytest.mark.parametrize(
+    ("free_gib", "has_baseline", "batch", "ms", "oom", "reason"),
+    [
+        (2, True, 64, 20, False, "memory_limit"),
+        (128, False, 64, 20, False, "missing_baseline"),
+        (128, True, 64, 3000, False, "time_limit"),
+        (128, True, 64, 20, True, "out_of_memory"),
+        (128, True, 512, 20, False, "batch_limit"),
+    ],
+)
+def test_decode_limits_preserve_the_fixed_workload(
+    memory: dict[str, int],
+    free_gib: int,
+    has_baseline: bool,
+    batch: int,
+    ms: float,
+    oom: bool,
+    reason: str,
+) -> None:
+    memory["free"] = free_gib
+    (row,) = _decode_series(
+        batch=batch, latency_ms=lambda _: ms, fail_on_growth=oom, l1=_l1() if has_baseline else None
+    )
+    assert row.batch_search and row.batch_search.stop_reason == reason

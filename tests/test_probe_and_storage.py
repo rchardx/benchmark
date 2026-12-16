@@ -27,12 +27,47 @@ from bench.probe import (
     probe_and_resolve,
     run_l0_probe,
 )
+from bench.probe.telemetry import DeviceSensor
 from bench.runners import (
     discover_external_tools,
     parse_fio_json,
     parse_nccl_tests_stdout,
     parse_perftest_stdout,
+    plugins,
 )
+
+
+@patch.dict(os.environ)
+def test_triton_assembler_must_cover_all_visible_architectures(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    def assembler(name: str, unsupported: str) -> Path:
+        path = tmp_path / name / "ptxas"
+        path.parent.mkdir()
+        path.write_text(f'#!/bin/sh\ntest "$1" != "--gpu-name={unsupported}"\n')
+        path.chmod(0o755)
+        return path
+
+    bundled = assembler("bundled", "sm_103a")
+    legacy = assembler("legacy", "sm_103a")
+    modern = assembler("modern", "sm_70")
+    toolkit = assembler("toolkit", "sm_50")
+    os.environ["PATH"] = os.pathsep.join(map(str, (legacy.parent, modern.parent)))
+    monkeypatch.setattr(plugins, "_EXTRA_SEARCH_DIRS", (str(toolkit.parent),))
+    env = "TRITON_PTXAS_PATH"
+    os.environ.pop(env, None)
+
+    assert plugins._select_ptxas(str(bundled), {"sm_90a"}) == str(bundled)
+    assert env not in os.environ
+    assert plugins._select_ptxas(str(bundled), {"sm_103a"}) == str(modern)
+    assert os.environ[env] == str(modern)
+
+    # An explicit assembler must cover the entire fleet. Automatic selection can continue.
+    targets = {"sm_70", "sm_103a"}
+    with pytest.raises(RuntimeError, match="sm_70"):
+        plugins._select_ptxas(str(bundled), targets)
+    del os.environ[env]
+    assert plugins._select_ptxas(str(bundled), targets) == str(toolkit)
 
 
 def test_live_l0_probe_and_telemetry_on_host() -> None:
@@ -59,14 +94,63 @@ def test_live_l0_probe_and_telemetry_on_host() -> None:
         assert g0.derived_mem_bw_spec_gbps is not None and g0.derived_mem_bw_spec_gbps > 100.0
         assert g0.derived_dense_tflops_spec.get("bf16", 0.0) > 10.0
 
+    start = time.monotonic()
     with TelemetrySampler(sampling_hz=25, backend=l0.backend) as sampler:
         sampler.set_stage("l1_gpu")
         time.sleep(0.16)
     samples = sampler.samples
+    clocks = sampler.window_clocks(0, start, time.monotonic())
+    assert sorted(clocks) == sorted(
+        s.sm_clock_mhz for s in samples if s.device_index == 0 and s.sm_clock_mhz
+    )
+    assert not sampler.window_clocks(0, start - 1, start - 0.1)
     assert len(samples) >= 2
     assert any(s.stage == "l1_gpu" for s in samples)
     if torch.cuda.is_available():
         assert any(s.device_index == 0 for s in samples)
+
+
+@pytest.mark.parametrize(
+    ("sockets", "channels", "dimms", "reported", "estimated"),
+    [
+        (1, 4, 1, 4, False),
+        (2, 8, 1, 16, False),
+        (2, 8, 2, 32, False),
+        (2, 8, 2, 16, True),
+        (2, 8, 2, 15, None),
+    ],
+)
+def test_xeon_bandwidth_depends_on_channels_and_configured_rates(
+    sockets: int, channels: int, dimms: int, reported: int, estimated: bool | None
+) -> None:
+    from bench.probe.auto_discover import _xeon_memory_layout
+
+    slots = [(s, ch, d) for s in range(sockets) for ch in range(channels) for d in range(dimms)]
+    labels = [f"CPU_SrcID#{s}_MC#{ch}_Chan#0_DIMM#{d}" for s, ch, d in slots]
+    properties = "\n".join(
+        f"MEMORY_DEVICE_{index}_{field}"
+        for index, (socket, ch, dimm) in enumerate(slots[:reported])
+        for field in (
+            "CONFIGURED_SPEED_MTS=5200",
+            "SPEED_MTS=6400",
+            "DATA_WIDTH=64",
+            f"BANK_LOCATOR=P{socket}_Node0_Channel{ch}_Dimm{dimm}",
+        )
+    )
+    layout = _xeon_memory_layout(properties, labels, sockets)
+    expected = None if estimated is None else (sockets * channels, 5200, estimated)
+    assert layout == expected
+    assert _xeon_memory_layout(properties.replace("5200", "4800", 1), labels, sockets) is None
+    assert (
+        _xeon_memory_layout(
+            properties.replace("CONFIGURED_SPEED_MTS", "SPEED_MTS"), labels, sockets
+        )
+        is None
+    )
+    if estimated:
+        # Partial rates require symmetric population and one complete socket.
+        assert _xeon_memory_layout(properties, labels[:-1], sockets) is None
+        assert _xeon_memory_layout(properties.replace("P0_", "P1_", 1), labels, sockets) is None
 
 
 def test_blackwell_cluster_retains_mx_only_requests() -> None:
@@ -116,12 +200,16 @@ def test_cuda_visibility_follows_runtime_not_nvml(available: bool, count: int) -
         multi_processor_count=132,
         total_memory=80 * 1024**3,
     )
-    nvml = MagicMock()
+    nvml = MagicMock(NVMLError=RuntimeError)
     nvml.nvmlDeviceGetCount.return_value = 2
     nvml.nvmlDeviceGetHandleByIndex.side_effect = ["hidden", "visible"]
     nvml.nvmlDeviceGetHandleByUUID.return_value = "visible"
     nvml.nvmlDeviceGetUUID.return_value = f"GPU-{uuid}"
     nvml.nvmlDeviceGetPowerManagementLimit.side_effect = {"hidden": 300000, "visible": 700000}.get
+    nvml.nvmlDeviceGetPowerUsage.side_effect = {"hidden": 100000, "visible": 325500}.get
+    nvml.nvmlDeviceGetClockInfo.return_value = 1950
+    nvml.nvmlDeviceGetTotalEnergyConsumption.return_value = 91000
+    nvml.nvmlDeviceGetTemperature.side_effect = RuntimeError("unsupported")
     with (
         patch.dict("sys.modules", pynvml=nvml),
         patch.object(torch.version, "hip", None, create=True),
@@ -131,35 +219,78 @@ def test_cuda_visibility_follows_runtime_not_nvml(available: bool, count: int) -
         patch.object(torch.cuda, "mem_get_info", return_value=(0, props.total_memory)),
     ):
         backend, gpus, _ = discover_gpus()
-    if not available or not count:
-        assert backend == "cpu" and not gpus
-        return
-    assert backend == "cuda"
-    (gpu,) = gpus
-    assert (gpu.index, gpu.vram_free_bytes, gpu.power_limit_watts) == (0, 0, 700.0)
-    nvml.nvmlDeviceGetHandleByUUID.assert_called_once_with(f"GPU-{uuid}")
+        if not available or not count:
+            assert backend == "cpu" and not gpus
+            return
+        assert backend == "cuda"
+        (gpu,) = gpus
+        assert (gpu.index, gpu.vram_free_bytes, gpu.power_limit_watts) == (0, 0, 700.0)
+        sensor = DeviceSensor(gpu.index)
+        sample = sensor.sample(0.1, "L1_micro", 25)
+        assert sample.device_index == gpu.index and sample.temp_c is None
+        assert sample.power_watts == sensor.read_power_watts() == 325.5
+        assert sample.sm_clock_mhz == sensor.read_sm_clock_mhz() == 1950
+        assert sensor.read_energy_mj() == 91000
+        nvml.nvmlDeviceGetHandleByIndex.assert_not_called()
 
 
-def test_rocm_visibility_uses_runtime_device_and_management_handle() -> None:
+@pytest.mark.parametrize("readable", [(0, 1), (1,), ()])
+def test_rocm_discovery_and_telemetry_follow_visible_hip_order(readable: tuple[int, ...]) -> None:
     props = SimpleNamespace(
         name="AMD Instinct MI250", gcnArchName="gfx90a:xnack-", multi_processor_count=104
     )
-    smi = MagicMock()
-    smi.amdsmi_get_processor_handles.return_value = ["hidden", "visible"]
-    smi.amdsmi_get_gpu_device_uuid.return_value = "visible-uuid"
+    smi = MagicMock(AmdSmiException=RuntimeError)
+    smi.amdsmi_get_processor_handles.return_value = ["a", "hidden", "b"]
+    smi.amdsmi_get_gpu_device_uuid.side_effect = lambda h: f"uuid-{h}"
+    power = {"a": 250, "hidden": 450, "b": 350}
+    smi.amdsmi_get_power_info.side_effect = lambda h: {
+        "average_socket_power": "N/A",
+        "current_socket_power": power[h],
+    }
+    smi.amdsmi_get_clock_info.return_value = {"clk": 2300}
+    smi.amdsmi_get_temp_metric.return_value = 60
+    sampler = TelemetrySampler(backend="rocm")
     with (
         patch.dict("sys.modules", amdsmi=smi),
         patch.object(torch.version, "hip", "6.4", create=True),
         patch.object(torch.cuda, "is_available", return_value=True),
-        patch.object(torch.cuda, "device_count", return_value=1),
+        patch.object(torch.cuda, "device_count", return_value=2),
         patch.object(torch.cuda, "get_device_properties", return_value=props),
         patch.object(torch.cuda, "mem_get_info", return_value=(0, 64 * 1024**3)),
-        patch.object(torch.cuda, "_get_amdsmi_handler", return_value="visible", create=True),
+        patch.object(torch.cuda, "_get_amdsmi_handler", create=True) as resolve,
     ):
+        resolve.side_effect = lambda i: ("b", "a")[i]
         backend, gpus, _ = discover_gpus()
-    (gpu,) = gpus
-    assert (backend, gpu.arch_code, gpu.vram_free_bytes) == ("rocm", "gfx90a", 0)
-    smi.amdsmi_get_gpu_device_uuid.assert_called_once_with("visible")
+        # Losing sensor access after discovery must not renumber the remaining GPUs.
+        resolve.side_effect = [
+            h if i in readable else RuntimeError("unavailable") for i, h in enumerate(("b", "a"))
+        ]
+        sensors = DeviceSensor.visible()
+        sampler._record_tick(0.1, 25, sensors)
+    assert (backend, gpus[0].arch_code, gpus[0].vram_free_bytes) == ("rocm", "gfx90a", 0)
+    assert [(g.index, g.uuid) for g in gpus] == [(0, "uuid-b"), (1, "uuid-a")]
+    if not readable:
+        (host,) = sampler.samples
+        assert host.device_index == -1 and host.cpu_util_pct == 25
+        return
+    assert [(s.device_index, s.power_watts) for s in sampler.samples] == [
+        (i, (350, 250)[i]) for i in readable
+    ]
+    for sensor, sample in zip(sensors, sampler.samples, strict=True):
+        assert sample.sm_clock_mhz == sensor.read_sm_clock_mhz() == 2300
+        assert sample.power_watts == sensor.read_power_watts()
+        assert (sample.temp_c, sample.mem_temp_c) == sensor.read_temperatures() == (60, 60)
+        assert sensor.read_energy_mj() is None
+    smi.amdsmi_get_clk_freq.assert_not_called()
+
+    # Missing and unsupported counters never become clock or efficiency measurements.
+    smi.amdsmi_get_power_info.side_effect = None
+    for value in (0, "N/A", 0xFFFFFFFF, None):
+        smi.amdsmi_get_power_info.return_value = {"average_socket_power": value}
+        smi.amdsmi_get_clock_info.return_value = {"clk": value}
+        sample = sensors[0].sample(0.2, "L1_micro", 25)
+        assert sample.sm_clock_mhz is sample.mem_clock_mhz is sample.power_watts is None
+        assert sample.temp_c == 60
 
 
 def test_cpu_only_resolution_disables_gpu_stages() -> None:
@@ -271,6 +402,31 @@ def test_external_runner_output_parsers() -> None:
     lat_parsed = parse_perftest_stdout(sample_ib_lat)
     assert lat_parsed["lat_p50_us"] == 1.85
     assert lat_parsed["lat_p99_us"] == 2.44
+
+
+def test_auto_mounts_skip_unreadable_directories_and_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    blocked = tmp_path / "blocked"
+    regular = tmp_path / "file"
+    regular.touch()
+    parts = [
+        SimpleNamespace(mountpoint=str(p), fstype="ext4", device="test") for p in (blocked, regular)
+    ]
+    original = Path.stat
+    visited = []
+
+    def stat_path(path: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+        if path == blocked:
+            visited.append(path)
+            raise PermissionError(path)
+        return original(path, follow_symlinks=follow_symlinks)
+
+    monkeypatch.setattr(Path, "stat", stat_path)
+    monkeypatch.setattr("psutil.disk_partitions", lambda all: parts)
+    mounts = discover_mounts()
+    assert visited == [blocked]
+    assert not {str(blocked), str(regular)}.intersection(m.mountpoint for m in mounts)
 
 
 def test_filesystem_budget_and_cleanup_per_mount(tmp_path: Path) -> None:

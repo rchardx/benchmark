@@ -2,7 +2,15 @@
 
 from __future__ import annotations
 
-from bench.core.models import CollectivePointRow, L1MicroResult, OpBenchRow, TimingSummary
+from bench.core.models import (
+    CollectivePointRow,
+    CpuSpec,
+    HostCpuUsage,
+    L1MicroResult,
+    OpBenchRow,
+    TimingSummary,
+    TrainRow,
+)
 
 
 def format_metric(value: float | None, spec: str, suffix: str = "") -> str:
@@ -14,6 +22,26 @@ def cpu_triad_gbps(l1: L1MicroResult | None) -> float | None:
     if l1 is None:
         return None
     return l1.cpu.stream_triad_gbps or None
+
+
+def host_cpu_usage(usage: dict[str, HostCpuUsage]) -> str:
+    return " · ".join(f"{stage} {cpu.median_pct:.1f}%" for stage, cpu in usage.items()) or "n/a"
+
+
+def cpu_peak_label(cpu: CpuSpec) -> str:
+    peak = format_metric(cpu.derived_mem_bw_spec_gbps, ".1f", " GB/s")
+    if cpu.memory_rate_extrapolated:
+        peak += " (estimated)"
+    if cpu.memory_channels and cpu.memory_rate_mts:
+        peak += f" · {cpu.memory_channels} × {cpu.memory_rate_mts} MT/s"
+    return peak
+
+
+def training_phases(row: TrainRow) -> str:
+    p = row.phases
+    if p is None:
+        return "n/a"
+    return f"{p.forward_ms:.2f} / {p.backward_ms:.2f} / {p.optimizer_ms:.2f}"
 
 
 def percent_of_peak(measured: float | None, peak: float | None) -> float | None:
@@ -39,7 +67,11 @@ def collective_latency(row: CollectivePointRow) -> str:
 
 def operator_latency(timing: TimingSummary) -> str:
     """Keep microsecond-scale differences visible alongside millisecond operators."""
-    return " / ".join(f"{ms * 1000:,.2f}" for ms in (timing.p50_ms, timing.p99_ms, timing.max_ms))
+    latency = " / ".join(
+        f"{ms * 1000:,.2f}" for ms in (timing.p50_ms, timing.p99_ms, timing.max_ms)
+    )
+    spread = timing.cold_p50_spread_pct
+    return latency if spread is None else f"{latency} (p50 spread {spread:.2f}%)"
 
 
 def operator_throughput(op: OpBenchRow) -> str:

@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import contextlib
 import time
-from typing import Any
 
 import numpy as np
 import torch
@@ -12,122 +10,7 @@ import torch
 from bench.config.schemas import BenchmarkConfig
 from bench.core.models import Anomaly, L0ProbeResult, StabilityResult
 from bench.kernels.triton_ops import run_triton_power_virus_step, run_triton_sm_clock_probe
-
-_STAB_ERRS = (ImportError, AttributeError, RuntimeError, ValueError, TypeError, OSError)
-
-
-class _DeviceStabilitySensor:
-    """Lightweight NVML / AMDSMI telemetry reader for clock, power, temperature, and ECC counters."""
-
-    def __init__(self, device_index: int) -> None:
-        self.device_index = device_index
-        self._pynvml: Any = None
-        self._nvml_h: Any = None
-        self._nvml_err: type[BaseException] = RuntimeError
-        self._amdsmi: Any = None
-        self._amd_h: Any = None
-        self._amd_err: type[BaseException] = RuntimeError
-
-        if torch.version.hip is None:
-            try:
-                import pynvml
-
-                self._nvml_err = getattr(pynvml, "NVMLError", RuntimeError)
-                pynvml.nvmlInit()
-                self._pynvml = pynvml
-                self._nvml_h = pynvml.nvmlDeviceGetHandleByIndex(device_index)
-            except (*_STAB_ERRS, self._nvml_err):
-                self._nvml_h = None
-        else:
-            try:
-                import amdsmi
-
-                self._amd_err = getattr(amdsmi, "AmdSmiException", RuntimeError)
-                amdsmi.amdsmi_init()
-                handles = amdsmi.amdsmi_get_processor_handles()
-                if device_index < len(handles):
-                    self._amdsmi = amdsmi
-                    self._amd_h = handles[device_index]
-            except (*_STAB_ERRS, self._amd_err):
-                self._amd_h = None
-
-    def sample(self) -> tuple[float | None, float | None, float | None, float | None]:
-        """Return `(sm_clock_mhz, power_watts, gpu_temp_c, mem_temp_c)`."""
-        clk: float | None = None
-        pwr: float | None = None
-        temp: float | None = None
-        mtemp: float | None = None
-
-        if self._nvml_h is not None:
-            p = self._pynvml
-            errs = (*_STAB_ERRS, self._nvml_err)
-            with contextlib.suppress(*errs):
-                c = p.nvmlDeviceGetClockInfo(self._nvml_h, p.NVML_CLOCK_SM)
-                clk = float(c) if c > 0 else None
-            with contextlib.suppress(*errs):
-                mw = p.nvmlDeviceGetPowerUsage(self._nvml_h)
-                pwr = float(mw) / 1000.0 if mw > 0 else None
-            with contextlib.suppress(*errs):
-                t = p.nvmlDeviceGetTemperature(self._nvml_h, p.NVML_TEMPERATURE_GPU)
-                temp = float(t)
-        elif self._amd_h is not None:
-            a = self._amdsmi
-            aerrs = (*_STAB_ERRS, self._amd_err)
-            with contextlib.suppress(*aerrs):
-                # get_clk_freq's "current" is a frequency-table index, not MHz.
-                cinfo = a.amdsmi_get_clock_info(self._amd_h, a.AmdSmiClkType.GFX)
-                c = cinfo.get("clk")
-                if isinstance(c, (int, float)) and 0 < c < 0xFFFF:
-                    clk = float(c)
-            with contextlib.suppress(*aerrs):
-                pinfo = a.amdsmi_get_power_info(self._amd_h)
-                if isinstance(pinfo, dict):
-                    for k in ("average_socket_power", "current_socket_power", "socket_power"):
-                        if pinfo.get(k):
-                            pwr = float(pinfo[k])
-                            break
-            with contextlib.suppress(*aerrs):
-                t = a.amdsmi_get_temp_metric(
-                    self._amd_h,
-                    a.AmdSmiTemperatureType.JUNCTION,
-                    a.AmdSmiTemperatureMetric.CURRENT,
-                )
-                temp = float(t)
-            with contextlib.suppress(*aerrs):
-                mt = a.amdsmi_get_temp_metric(
-                    self._amd_h,
-                    a.AmdSmiTemperatureType.HBM_0,
-                    a.AmdSmiTemperatureMetric.CURRENT,
-                )
-                mtemp = float(mt)
-
-        return clk, pwr, temp, mtemp
-
-    def read_ecc_counts(self) -> tuple[int, int]:
-        """Return `(volatile_corrected, volatile_uncorrected)` ECC totals."""
-        if self._nvml_h is not None:
-            p = self._pynvml
-            errs = (*_STAB_ERRS, self._nvml_err)
-            corr = 0
-            uncorr = 0
-            with contextlib.suppress(*errs):
-                corr = int(
-                    p.nvmlDeviceGetTotalEccErrors(
-                        self._nvml_h,
-                        p.NVML_MEMORY_ERROR_TYPE_CORRECTED,
-                        p.NVML_VOLATILE_ECC,
-                    )
-                )
-            with contextlib.suppress(*errs):
-                uncorr = int(
-                    p.nvmlDeviceGetTotalEccErrors(
-                        self._nvml_h,
-                        p.NVML_MEMORY_ERROR_TYPE_UNCORRECTED,
-                        p.NVML_VOLATILE_ECC,
-                    )
-                )
-            return corr, uncorr
-        return 0, 0
+from bench.probe.telemetry import DeviceSensor
 
 
 def run_stability_microbench(
@@ -144,7 +27,7 @@ def run_stability_microbench(
         return None, []
 
     duration_s = float(stab_cfg.burn_duration_seconds)
-    sensors = [_DeviceStabilitySensor(i) for i in range(n_gpus)]
+    sensors = [DeviceSensor(i) for i in range(n_gpus)]
     ecc_start = [s.read_ecc_counts() for s in sensors]
 
     # Pre-allocate coupled Tensor Core GEMM + Triton HBM streaming buffers per GPU.
@@ -238,7 +121,7 @@ def run_stability_microbench(
 
         if elapsed - last_sample_t >= 0.15 or initial_clk is None:
             last_sample_t = elapsed
-            clk0, _pwr0, _tmp0, _mtmp0 = sensors[0].sample()
+            clk0 = sensors[0].read_sm_clock_mhz()
             if clk0 is None:
                 _, clk0 = run_triton_sm_clock_probe(torch.device("cuda:0"))
             if initial_clk is None and elapsed >= min(0.20, duration_s * 0.25) and clk0 is not None:
@@ -247,7 +130,8 @@ def run_stability_microbench(
                 final_clk = clk0
 
             for s in sensors:
-                _, pwr, tmp, mtmp = s.sample()
+                pwr = s.read_power_watts()
+                tmp, mtmp = s.read_temperatures()
                 if pwr is not None and pwr > 0:
                     power_readings.append(pwr)
                 if tmp is not None and tmp > 0:

@@ -13,7 +13,14 @@ from rich.text import Text
 
 from bench.core.models import Anomaly, BenchmarkRunBundle, L0ProbeResult
 from bench.reporting.markdown_report import batch_label
-from bench.reporting.metrics import collective_latency, cpu_triad_gbps, percent_of_peak, size_label
+from bench.reporting.metrics import (
+    collective_latency,
+    cpu_peak_label,
+    cpu_triad_gbps,
+    percent_of_peak,
+    size_label,
+    training_phases,
+)
 from bench.reporting.metrics import format_metric as _fmt
 from bench.reporting.step_time import step_time_components
 
@@ -142,12 +149,12 @@ def render_run_dashboard(
     if bundle.l1 is not None:
         l1 = bundle.l1
         t1a = Table(
-            title="1A. Empirical Hardware Ceiling Scorecard (L0 Dynamic Spec vs. L1 Measured)",
+            title="1A. Empirical Hardware Ceiling Scorecard (L0 Spec vs. L1 Measured)",
             expand=False,
         )
         t1a.add_column("Subsystem")
         t1a.add_column("Metric")
-        t1a.add_column("L0 Dynamic Peak", justify="right")
+        t1a.add_column("L0 Spec", justify="right")
         t1a.add_column("L1 Measured", justify="right")
         t1a.add_column("Efficiency", justify="right")
 
@@ -156,7 +163,7 @@ def render_run_dashboard(
         t1a.add_row(
             f"CPU ({cpu.physical_cores}C)",
             "System Memory STREAM Triad",
-            _fmt(cpu_bw_spec, ".1f", " GB/s"),
+            cpu_peak_label(cpu),
             _fmt(bandwidth, ".1f", " GB/s"),
             _fmt(percent_of_peak(bandwidth, cpu_bw_spec), ".1f", "%"),
         )
@@ -302,8 +309,9 @@ def render_run_dashboard(
                 title="3A. Qwen3-1.7B Single-GPU vs. DP=N Training (100% Offline Synthetic)",
                 expand=False,
             )
-            t3a.add_column("Mode & Shape")
+            t3a.add_column("Mode & Shape", min_width=18)
             t3a.add_column("Time / u-Step", justify="right")
+            t3a.add_column("Fwd / Bwd / AdamW (ms/step)", justify="right")
             t3a.add_column("Tok/s/GPU", justify="right")
             t3a.add_column("Node Tok/s", justify="right")
             t3a.add_column("Emp-MFU (L0)", justify="right")
@@ -320,6 +328,7 @@ def render_run_dashboard(
                 t3a.add_row(
                     f"{mode_lbl} {shape_lbl}\n{batch_label(tr)}",
                     f"{tr.time_per_micro_step_ms:.2f} ms",
+                    training_phases(tr),
                     f"{tr.tokens_per_sec_per_gpu:,.0f}",
                     f"{tr.tokens_per_sec_node:,.0f}",
                     _fmt(tr.empirical_mfu_pct, ".1f", "%") + l0_s,
@@ -333,16 +342,15 @@ def render_run_dashboard(
                 title="3B. Qwen3-1.7B Inference Matrix (Prefill TTFT & Decode TPOT)", expand=False
             )
             t3b.add_column("Phase & Precision")
-            t3b.add_column("Batch x Context", justify="right")
+            t3b.add_column("Batch x Context", justify="right", min_width=18)
             t3b.add_column("TTFT / TPOT (p50 / p99)", justify="right")
             t3b.add_column("Tok/s/GPU", justify="right")
             t3b.add_column("Node Tok/s", justify="right")
             t3b.add_column("Empirical Eff", justify="right")
             for ir in bundle.l4.infer_rows:
                 name, eff = ir.empirical_efficiency
-                graph_tag = " [Graph]" if ir.cuda_graph_enabled else ""
                 t3b.add_row(
-                    f"{ir.phase.capitalize()} · {ir.dtype.upper()}{graph_tag}",
+                    f"{ir.phase.capitalize()} · {ir.dtype.upper()}",
                     f"B={ir.batch_size}, S={ir.seq_or_context_len}\n{batch_label(ir)}",
                     f"{ir.latency_metric} {ir.timing.p50_ms:.2f} / {ir.timing.p99_ms:.2f} ms",
                     f"{ir.tokens_per_sec_per_gpu:,.0f}",

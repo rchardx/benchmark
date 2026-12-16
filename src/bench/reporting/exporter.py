@@ -85,6 +85,9 @@ def build_headline_kpis(
                 "seq_len": best_tr.seq_len,
                 "grad_accum_steps": best_tr.grad_accum_steps,
                 "checkpointed": best_tr.checkpointed,
+                "adamw_impl": best_tr.adamw_impl,
+                "phases": best_tr.phases.model_dump() if best_tr.phases else None,
+                "fp8_linear_compiled": best_tr.fp8_linear_compiled,
                 "cv_pct": round(best_tr.timing.cv_pct, 2),
                 "adaptive": best_tr.adaptive,
                 "mode": best_tr.parallel_mode,
@@ -106,6 +109,7 @@ def build_headline_kpis(
                 infer_kpi["prefill_batch_size"] = pf.batch_size
                 infer_kpi["prefill_dtype"] = pf.dtype
                 infer_kpi["prefill_seq_len"] = pf.seq_or_context_len
+                infer_kpi["prefill_graph"] = pf.cuda_graph_enabled
                 infer_kpi["prefill_adaptive"] = pf.adaptive
                 infer_kpi["prefill_ttft_ms"] = round(pf.timing.p50_ms, 2)
             best_dec = l4.headline_inference("decode")
@@ -115,6 +119,7 @@ def build_headline_kpis(
                 infer_kpi["decode_dtype"] = best_dec.dtype
                 infer_kpi["decode_context"] = best_dec.seq_or_context_len
                 infer_kpi["decode_cv_pct"] = round(best_dec.timing.cv_pct, 2)
+                infer_kpi["decode_graph"] = best_dec.cuda_graph_enabled
                 infer_kpi["decode_adaptive"] = best_dec.adaptive
                 infer_kpi["decode_peak_node_tok_s"] = round(best_dec.tokens_per_sec_node, 1)
                 infer_kpi["decode_tpot_ms"] = round(best_dec.timing.p50_ms, 3)
@@ -174,9 +179,10 @@ def _serialize_compact_agent_digest(digest: AgentDigest) -> str:
     return json.dumps(minimal.model_dump(mode="json"), separators=(",", ":"))
 
 
-def _timing_columns(timing: TimingSummary) -> dict[str, float | int]:
+def _timing_columns(timing: TimingSummary) -> dict[str, float | int | None]:
     return {
         "samples": timing.iters,
+        "cold_p50_spread_pct": timing.cold_p50_spread_pct,
         "measured_ms": timing.measured_ms,
         "p50_ms": timing.p50_ms,
         "p99_ms": timing.p99_ms,
@@ -291,18 +297,23 @@ def _write_metrics_parquet(bundle: BenchmarkRunBundle, path: Path) -> None:
 
     if bundle.l4 is not None:
         waterfalls = bundle.l3.match_waterfalls(bundle.l4) if bundle.l3 else {}
+        by_regime = {(row.regime_key, row.world_size): wf for wf, row in waterfalls.values()}
         for tr in bundle.l4.train_rows:
-            match = waterfalls.get(tr.regime_key)
-            wf = match[0] if match else None
+            wf = by_regime.get((tr.regime_key, tr.world_size))
             rows.append(
                 {
                     "run_id": run_id,
                     "stage": "L4",
                     "category": f"train_{tr.parallel_mode}",
+                    "world_size": tr.world_size,
+                    "weak_scaling_efficiency_pct": tr.weak_scaling_efficiency_pct,
                     "name": f"B{tr.micro_batch_size}_S{tr.seq_len}_ga{tr.grad_accum_steps}_w{tr.world_size}",
                     "dtype": tr.dtype,
                     "adaptive": tr.adaptive,
                     "checkpointed": tr.checkpointed,
+                    "adamw_impl": tr.adamw_impl,
+                    "fp8_linear_compiled": tr.fp8_linear_compiled,
+                    **(tr.phases.model_dump() if tr.phases else {}),
                     **_timing_columns(tr.timing),
                     "predicted_ms": wf.l3_predicted_ms if wf else None,
                     "prediction_error_pct": wf.l3_to_l4_residual_pct if wf else None,
@@ -331,6 +342,9 @@ def _write_metrics_parquet(bundle: BenchmarkRunBundle, path: Path) -> None:
                         else None
                     ),
                     "uses_l2_projections": prediction.uses_l2_projections if prediction else None,
+                    "l2_projections_converged": prediction.l2_projections_converged
+                    if prediction
+                    else None,
                     "cuda_graph_enabled": ir.cuda_graph_enabled,
                     "gen_tokens": ir.gen_tokens,
                     "logits_to_keep": ir.logits_to_keep,
@@ -356,10 +370,19 @@ def _write_metrics_parquet(bundle: BenchmarkRunBundle, path: Path) -> None:
             ("unit", pa.string()),
             ("efficiency_pct", pa.float64()),
             ("adaptive", pa.bool_()),
+            ("world_size", pa.int64()),
+            ("weak_scaling_efficiency_pct", pa.float64()),
             ("checkpointed", pa.bool_()),
+            ("adamw_impl", pa.string()),
+            ("fp8_linear_compiled", pa.bool_()),
+            ("forward_ms", pa.float64()),
+            ("backward_ms", pa.float64()),
+            ("optimizer_ms", pa.float64()),
             ("predicted_ms", pa.float64()),
             ("prediction_error_pct", pa.float64()),
             ("uses_l2_projections", pa.bool_()),
+            ("l2_projections_converged", pa.bool_()),
+            ("cold_p50_spread_pct", pa.float64()),
             ("cuda_graph_enabled", pa.bool_()),
             ("gen_tokens", pa.int64()),
             ("logits_to_keep", pa.int64()),

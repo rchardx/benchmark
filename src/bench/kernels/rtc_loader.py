@@ -58,7 +58,7 @@ class _CtypesCpuProbeAdapter:
             ctypes.c_int,
             ctypes.POINTER(ctypes.c_double),
         ]
-        self._lib.bench_run_stream_benchmark.restype = None
+        self._lib.bench_run_stream_benchmark.restype = ctypes.c_int
         self._lib.bench_measure_pointer_chase_ns.argtypes = [ctypes.c_int64, ctypes.c_int64]
         self._lib.bench_measure_pointer_chase_ns.restype = ctypes.c_double
 
@@ -71,18 +71,13 @@ class _CtypesCpuProbeAdapter:
         iters: int,
         num_threads: int,
         allowed_cpus: list[int],
-    ) -> list[float]:
+    ) -> tuple[list[float], int]:
         out = (ctypes.c_double * 4)()
-        if allowed_cpus:
-            cpu_arr = (ctypes.c_int * len(allowed_cpus))(*[int(c) for c in allowed_cpus])
-            self._lib.bench_run_stream_benchmark(
-                int(n_elems), int(iters), int(num_threads), cpu_arr, len(allowed_cpus), out
-            )
-        else:
-            self._lib.bench_run_stream_benchmark(
-                int(n_elems), int(iters), int(num_threads), None, 0, out
-            )
-        return [float(out[i]) for i in range(4)]
+        cpus = (ctypes.c_int * len(allowed_cpus))(*allowed_cpus)
+        team_size = self._lib.bench_run_stream_benchmark(
+            n_elems, iters, num_threads, cpus, len(cpus), out
+        )
+        return list(out), team_size
 
     def measure_pointer_chase_ns(self, working_set_bytes: int, steps: int) -> float:
         return float(self._lib.bench_measure_pointer_chase_ns(int(working_set_bytes), int(steps)))
