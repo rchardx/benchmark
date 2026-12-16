@@ -33,7 +33,7 @@ cpu = [
 ]
 cuda = [
   "torch>=2.7.0 ; sys_platform == 'linux'",
-  "torchao>=0.9.0 ; sys_platform == 'linux'",
+  "torchao==0.15.0 ; sys_platform == 'linux'",
   "liger-kernel>=0.5.9 ; sys_platform == 'linux'",
   "nvidia-ml-py>=12.560 ; sys_platform == 'linux'",
   "cuda-python>=12.8 ; sys_platform == 'linux'",

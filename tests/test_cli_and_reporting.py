@@ -23,6 +23,7 @@ from bench.core import orchestrator
 from bench.core.models import (
     Anomaly,
     BatchSearch,
+    BenchmarkRunBundle,
     CollectivePointRow,
     CollectivesResult,
     CommOverlapRow,
@@ -52,6 +53,7 @@ from bench.core.models import (
     TelemetrySample,
     TimingSummary,
     TokenShape,
+    TrainingPhases,
     TrainRow,
     WaterfallBuckets,
 )
@@ -199,7 +201,9 @@ def _mock_dp8(
             bpe_tokenizer_mtok_per_s=94.2,
         )
 
-    def _gpu(_cfg: BenchmarkConfig, _l0: L0ProbeResult) -> GpuMicroResult:
+    def _gpu(
+        _cfg: BenchmarkConfig, _l0: L0ProbeResult, _sampler: TelemetrySampler | None = None
+    ) -> GpuMicroResult:
         return GpuMicroResult(
             active_sm_cu_verified=148,
             load_clock_mhz=1965.0,
@@ -337,7 +341,9 @@ def _mock_dp8(
                         flops=1.649e12,
                         bytes_accessed=1.01e9,
                         arithmetic_intensity=1632.0,
-                        timing=_sample_timing(0.91),
+                        timing=_sample_timing(0.91).model_copy(
+                            update={"cold_trial_p50_ms": (0.9, 0.92)}
+                        ),
                         achieved_tflops=1812.0,
                         achieved_gbps=1110.0,
                         kernel_efficiency_pct=93.6,
@@ -395,6 +401,7 @@ def _mock_dp8(
                         dtype="bf16",
                         parallel_mode="single_gpu",
                         checkpointed=True,
+                        phases=TrainingPhases(forward_ms=140, backward_ms=300, optimizer_ms=32),
                         world_size=1,
                         micro_batch_size=16,
                         seq_len=4096,
@@ -556,17 +563,40 @@ def _mock_dp8(
     monkeypatch.setattr(llmbench, "run_l4_llmbench", _l4)
 
 
-def test_orchestrator_full_export_and_offline_html_parquet(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    mount_dir = tmp_path / "mount_nvme"
-    mount_dir.mkdir()
-    out_dir = tmp_path / "runs"
+def test_host_load_warning_counts_ticks_once_and_excludes_cpu_stages() -> None:
+    samples = [
+        TelemetrySample(timestamp_s=t, device_index=i, stage=stage, cpu_util_pct=usage)
+        for stage, usage, count in (
+            ("L1_micro", 98, 10),
+            ("L2_opbench", 97, 9),
+            ("L4_llmbench", 80, 10),
+        )
+        for t in range(count)
+        for i in range(8)
+    ]
+    (finding,) = orchestrator._host_load_findings(samples)
+    assert finding.code == "HIGH_HOST_CPU_USAGE" and finding.target == "L4_llmbench"
+    assert "80.0% over 10 ticks" in finding.detail
 
-    cfg = load_benchmark_config(suite="quick", output_dir=out_dir)
-    _mock_dp8(monkeypatch, mount_dir, with_warning=True)
-    bundle, run_dir = execute_benchmark_run(cfg, json_mode=True)
 
+type Export = tuple[BenchmarkRunBundle, Path]
+
+
+@pytest.fixture(scope="module")
+def dp8_export(tmp_path_factory: pytest.TempPathFactory) -> Export:
+    root = tmp_path_factory.mktemp("reports")
+    mount = root / "mount_nvme"
+    mount.mkdir()
+    cfg = load_benchmark_config(suite="quick", output_dir=root / "runs")
+    with pytest.MonkeyPatch.context() as patcher:
+        _mock_dp8(patcher, mount, with_warning=True)
+        return execute_benchmark_run(cfg, json_mode=True)
+
+
+def test_run_artifacts_and_cleanup(dp8_export: Export) -> None:
+    bundle, run_dir = dp8_export
+    mount_dir = Path(bundle.l0.mounts[0].mountpoint)
+    out_dir = run_dir.parent
     assert bundle.digest.exit_code == int(ExitCode.COMPLETED_WITH_WARNINGS)
     assert bundle.digest.scratch_cleaned is True
     assert bundle.digest.residual_scratch_bytes == 0
@@ -592,7 +622,9 @@ def test_orchestrator_full_export_and_offline_html_parquet(
     digest_bytes = (run_dir / "agent_digest.json").read_bytes()
     assert len(digest_bytes) < MAX_AGENT_DIGEST_BYTES
 
-    # Verify summary.md & Rich terminal dashboard contain DP8, Cold-vs-Warm FS, and Waterfall
+
+def test_text_reports_cover_scaling_storage_and_warnings(dp8_export: Export) -> None:
+    bundle, run_dir = dp8_export
     md_text = (run_dir / "summary.md").read_text(encoding="utf-8")
     assert "DP8 DDP" in md_text and "DP8 FSDP2" in md_text
     assert "p99 n/a" in md_text
@@ -608,7 +640,9 @@ def test_orchestrator_full_export_and_offline_html_parquet(
     assert "4. Step-Time Breakdown (L0 -> L4)" in term_text
     assert "Loss Waterfall" not in term_text and "self-base" not in term_text
 
-    # Verify report.html is 100% offline and covers all 5 first-class UX requirements
+
+def test_offline_html_navigation_and_headlines(dp8_export: Export) -> None:
+    _, run_dir = dp8_export
     html_text = (run_dir / "report.html").read_text(encoding="utf-8")
     assert "Plotly.newPlot" in html_text
     assert '<script src="http' not in html_text.lower()
@@ -649,6 +683,11 @@ def test_orchestrator_full_export_and_offline_html_parquet(
     assert "Training regime (mode, dtype, B, S, GA, batch selection)" in html_text
     assert "GPU memory temp" in html_text and "256MB_VRAM" in html_text
 
+
+def test_operator_units_timings_and_glossary(dp8_export: Export) -> None:
+    bundle, run_dir = dp8_export
+    md_text = (run_dir / "summary.md").read_text()
+    html_text = (run_dir / "report.html").read_text()
     assert bundle.l2 is not None and load_run_bundle(run_dir).l2 == bundle.l2
     gemm, activation, norm = bundle.l2.ops
     timing = gemm.timing
@@ -668,7 +707,9 @@ def test_orchestrator_full_export_and_offline_html_parquet(
             f"{timing.p50_ms * 1000:,.2f} / {timing.p99_ms * 1000:,.2f} / {timing.max_ms * 1000:,.2f}"
             in report
         )
+        assert "p50 spread 2.20%" in report
         assert "Report glossary" in report
+        assert "Median host CPU usage by stage" in report and "L4_llmbench 18.0%" in report
         assert "L0 identifies hardware" in report and "L1 measures hardware ceilings" in report
         assert "L2 times isolated operators" in report and "L3 models the roofline" in report
         assert "L4 measures end-to-end training and inference" in report
@@ -682,19 +723,30 @@ def test_orchestrator_full_export_and_offline_html_parquet(
         assert "Activation checkpointing" in report
         assert "984.6 GB/s" in report and "6960.0 GB/s" in report
 
-    assert bundle.l1 is not None and bundle.l4 is not None
+
+def test_training_and_inference_timings(dp8_export: Export) -> None:
+    bundle, run_dir = dp8_export
+    md_text = (run_dir / "summary.md").read_text()
+    html_text = (run_dir / "report.html").read_text()
+    assert bundle.l4 is not None
     train = bundle.l4.train_rows[0]
     cv = f"{train.timing.cv_pct:.2f}%"
-    assert f"fixed | yes | 472.00 ms | {cv} |" in md_text
+    assert f"fixed | yes | 472.00 ms | 140.00 / 300.00 / 32.00 | {cv} |" in md_text
     assert "fixed | no | 478.50 ms" in md_text
     assert f"<td>yes</td><td>472.00 ms / micro-step</td><td>{cv}</td>" in html_text
-    assert "<td>fixed</td><td>yes</td>" in html_text
+    assert "<td>fixed</td><td>140.00 / 300.00 / 32.00</td><td>yes</td>" in html_text
     for ir in bundle.l4.infer_rows:
         row = next(line for line in md_text.splitlines() if line.startswith(f"| `{ir.phase}`"))
         assert f"ms | {ir.timing.cv_pct:.2f}% |" in row
         assert f"<td>{ir.timing.p99_ms:.3f}</td><td>{ir.timing.cv_pct:.2f}%</td>" in html_text
 
-    # Re-export a single-GPU subset without changing the original eight-GPU digest.
+
+def test_single_device_reexport_preserves_missing_and_zero_measurements(
+    dp8_export: Export, tmp_path: Path
+) -> None:
+    bundle, run_dir = dp8_export
+    assert bundle.l1 is not None and bundle.l4 is not None
+    train = bundle.l4.train_rows[0]
     single = bundle.model_copy()
     single.manifest = bundle.manifest.model_copy(update={"run_id": "single_gpu_ux"})
     single.l0 = bundle.l0.model_copy(update={"gpus": bundle.l0.gpus[:1]})
@@ -716,7 +768,7 @@ def test_orchestrator_full_export_and_offline_html_parquet(
     for record in legacy["infer_rows"]:
         record.update(obsolete)
     single.l4.infer_rows = L4LLMResult.model_validate(legacy).infer_rows
-    single_dir = export_run_bundle(single, out_dir)
+    single_dir = export_run_bundle(single, tmp_path)
     exported = json.loads((single_dir / "results.json").read_bytes())["l4"]
     assert exported["infer_rows"] == bundle.l4.model_dump(mode="json")["infer_rows"]
     digest = json.loads((single_dir / "agent_digest.json").read_bytes())
@@ -752,7 +804,10 @@ def test_orchestrator_full_export_and_offline_html_parquet(
     assert "Requires >= 2 GPUs" not in single_html
     assert 'class="pill mfu"' not in single_html  # No row matches the FSDP2 waterfall.
 
-    # Verify Parquet tables read cleanly via PyArrow
+
+def test_parquet_matches_per_stage_measurements(dp8_export: Export) -> None:
+    bundle, run_dir = dp8_export
+    mount_dir = bundle.l0.mounts[0].mountpoint
     metrics = pq.read_table(run_dir / "metrics.parquet").to_pylist()
     telem_tbl = pq.read_table(run_dir / "telemetry.parquet")
     times = {
@@ -769,6 +824,18 @@ def test_orchestrator_full_export_and_offline_html_parquet(
         (1716.7, "TFLOPS"),
         (6720.0, "GB/s"),
     ]
+    assert bundle.l2 is not None and bundle.l4 is not None
+    operators = [r for r in metrics if r["stage"] == "L2"]
+    for record, op in zip(operators, bundle.l2.ops, strict=True):
+        assert record["cold_p50_spread_pct"] == op.timing.cold_p50_spread_pct
+        assert record["samples"] == op.timing.iters
+        assert record["measured_ms"] == op.timing.measured_ms
+    training = [r for r in metrics if r["category"].startswith("train_")]
+    for record, step in zip(training, bundle.l4.train_rows, strict=True):
+        assert record["world_size"] == step.world_size
+        assert record["weak_scaling_efficiency_pct"] == step.weak_scaling_efficiency_pct
+        if step.phases:
+            assert step.phases.model_dump().items() <= record.items()
     assert telem_tbl["stage"].to_pylist() == [
         "L1_micro",
         "L1_filesystem",
@@ -797,7 +864,12 @@ def test_batch_search_preserves_presets_and_reports_observed_results(
     assert gpu is not None
     gpu.mamf_sweeps["nvfp4"] = GemmSweep(
         samples=[
-            GemmSample(shape=(16384, 8192, 8192), timing=_sample_timing(3.0), sm_clock_mhz=2577)
+            GemmSample(
+                shape=(16384, 8192, 8192),
+                timing=_sample_timing(3.0),
+                sm_clock_mhz=2577,
+                clock_samples=3,
+            )
         ],
         fixed_nk=(8192, 8192),
         target_m=4096,
@@ -832,6 +904,8 @@ def test_batch_search_preserves_presets_and_reports_observed_results(
         key="prefill_b1_s8192_kvbf16_gen1_keep1_eager",
         l1_floor_ms=10,
         predicted_ms=17.872,
+        uses_l2_projections=True,
+        l2_projections_converged=False,
         dominant_bound="compute",
     )
     l3 = L3RooflineResult(predictions=[prediction])
@@ -858,10 +932,14 @@ def test_batch_search_preserves_presets_and_reports_observed_results(
     html = (run_dir / "report.html").read_text(encoding="utf-8")
     for text in ((run_dir / "summary.md").read_text(encoding="utf-8"), html):
         assert "fixed N,K" in text and "16384 × 8192 × 8192" in text
-        assert text.count("17.87 ms / +20.0%") == 1
-        assert "364.0" in text and "2577" in text and "size_limit" in text
+        assert text.count("17.87 ms / +20.0% (L2 timing target missed)") == 1
+        assert "364.0" in text and "2577 (3)" in text and "size_limit" in text
+        assert f"{148 * 49152 * 2577 / 1e6:.2f}" in text
         assert "fixed · stop: missing_baseline; est. target B=n/a; tested B=16" in text
-        assert "adaptive · stop: memory_limit; est. target B=768; tested B=256,384" in text
+        assert (
+            "adaptive · graph replay · stop: memory_limit; est. target B=768; tested B=256,384"
+            in text
+        )
     terminal = render_run_dashboard(bundle)
     assert "missing_baseline" in terminal and "memory_limit" in terminal
     assert "adaptive" in terminal and "256,384" in terminal
@@ -886,6 +964,8 @@ def test_batch_search_preserves_presets_and_reports_observed_results(
     assert fixed["predicted_ms"] == prediction.predicted_ms
     assert fixed["prediction_error_pct"] == pytest.approx(20.0)
     assert fixed["kv_dtype"] == prefill.kv_dtype
+    assert fixed["l2_projections_converged"] is False
+    assert adaptive["l2_projections_converged"] is None
     assert adaptive["predicted_ms"] is adaptive["prediction_error_pct"] is None
 
 
@@ -1028,6 +1108,21 @@ def test_compare_runs_env_drift_and_reference_catalog(
     assert ref_comp.mode == "run_vs_ref"
     mamf_row = next(m for m in ref_comp.metrics if "BF16 MAMF" in m.metric)
     assert pytest.approx(mamf_row.ratio_a_over_b, rel=1e-3) == 1935.0 / 2250.0
+
+
+def test_gpu_jit_failure_blocks_before_measurement(monkeypatch: pytest.MonkeyPatch) -> None:
+    import torch
+
+    def missing_headers() -> None:
+        raise RuntimeError("missing Python.h")
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)
+    monkeypatch.setattr(cli_main, "prepare_triton", missing_headers)
+    for args, field in [(["doctor"], "jit_error"), (["run", "--suite", "quick"], "error")]:
+        result = CliRunner().invoke(cli_main.app, [*args, "--json"])
+        assert result.exit_code == ExitCode.PREFLIGHT_BLOCKED
+        assert json.loads(result.stdout)[field] == "missing Python.h"
 
 
 def test_typer_cli_commands_and_exit_codes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -11,6 +11,7 @@ from bench.config.schemas import (
     InferDecodePointSpec,
     InferPrefillPointSpec,
     ModelSpec,
+    StatisticalRigorConfig,
     TrainPointSpec,
 )
 from bench.core.models import (
@@ -30,11 +31,13 @@ from bench.core.models import (
     OptimizerShape,
     PredictedWorkloadPoint,
     RidgePoint,
+    TimingSummary,
     TokenShape,
     TrainRow,
     WaterfallBuckets,
     estimate_dp_communication,
     measured_ceilings,
+    unique_by,
 )
 
 
@@ -331,7 +334,8 @@ def _predict_inference(
     logits_to_keep: int,
     graph: bool,
     launch_ms: float,
-    projections: dict[tuple[str, GemmShape], float],
+    projections: dict[tuple[str, GemmShape], TimingSummary],
+    stats: StatisticalRigorConfig,
 ) -> PredictedWorkloadPoint:
     """Model sequential projections, attention and output head at their own precision."""
     a = spec.arch
@@ -360,6 +364,7 @@ def _predict_inference(
         kv_bytes = rows * spec.kv_cache_bytes_per_token(kv_dtype)
         workload = InferencePoint(
             phase="prefill",
+            graph=graph,
             batch=batch,
             length=point.seq_len,
             kv_dtype=kv_dtype,
@@ -389,12 +394,14 @@ def _predict_inference(
     # Never extrapolate a saturated GEMM to a one-token matrix-vector product.
     m = spec.inference_gemm_rows(rp.dtype, rows)
     measured = 0.0
+    converged = True
     uses_l2 = False
     for name, k, n, count in spec.inference_projections:
         latency = projections.get((name, GemmShape(M=m, K=k, N=n)))
         if latency is None:
             break
-        measured += count * latency
+        measured += count * latency.p50_ms
+        converged = converged and latency.meets_requirements(stats)
     else:
         uses_l2 = True
         proj_ms = max(proj_ms, layers * measured)
@@ -420,6 +427,7 @@ def _predict_inference(
         l1_floor_ms=floor,
         predicted_ms=max(operator_ms, dispatch_ms),
         uses_l2_projections=uses_l2,
+        l2_projections_converged=converged if uses_l2 else None,
         dominant_bound="launch"
         if dispatch_ms > operator_ms
         else ("compute" if sum(comp) >= sum(mem) + intermediate / bw else "memory_bw"),
@@ -499,13 +507,17 @@ def _predict_workloads(
         )
         if base is None:
             continue
+        matched = unique_by(
+            (op for op in (l2.ops if l2 else []) if op.dtype == dt),
+            lambda op: (op.op_name, op.shape),
+        )
         projections = {
-            (op.op_name, op.shape): op.timing.p50_ms
-            for op in (l2.ops if l2 else [])
-            if op.dtype == dt and isinstance(op.shape, GemmShape)
+            (name, shape): op.timing
+            for (name, shape), op in matched.items()
+            if isinstance(shape, GemmShape)
         }
         for point in points:
-            graph = isinstance(point, InferDecodePointSpec) and stage.use_cuda_graphs and is_gpu
+            graph = stage.use_cuda_graphs and is_gpu
             predictions.append(
                 _predict_inference(
                     model_spec,
@@ -516,6 +528,7 @@ def _predict_workloads(
                     graph=graph,
                     launch_ms=graph_launch_ms if graph else eager_launch_ms,
                     projections=projections,
+                    stats=cfg.workload.stats,
                 )
             )
     return predictions

@@ -380,12 +380,31 @@ def _run_inference_dtype(
         )
         pf_fn = partial(_execute_prefill_forward, model, prompt_ids, logits_to_keep)
 
+        graph = use_gpu and cfg.stages.l4_llm.use_cuda_graphs
         try:
-            pf_timing = benchmark_callable(
-                pf_fn,
-                stats=pf_stats,
-                device=device,
-            )
+            try:
+                pf_timing = benchmark_callable(
+                    pf_fn,
+                    stats=pf_stats,
+                    device=device,
+                    use_cudagraph=graph,
+                )
+            except torch.cuda.OutOfMemoryError:
+                raise
+            except RuntimeError as exc:
+                if not graph:
+                    raise
+                graph = False
+                anomalies.append(
+                    Anomaly(
+                        code="L4_PREFILL_GRAPH_UNAVAILABLE",
+                        severity="info",
+                        target=f"l4_llm.prefill.{dtype}.b{pf_pt.batch_size}_s{pf_pt.seq_len}",
+                        detail=f"Graph capture or replay failed. Running eager prefill. {exc}",
+                        remediation="Check graph support for the selected model and precision.",
+                    )
+                )
+                pf_timing = benchmark_callable(pf_fn, stats=pf_stats, device=device)
         except torch.cuda.OutOfMemoryError:
             torch.cuda.empty_cache()
             anomalies.append(
@@ -423,7 +442,7 @@ def _run_inference_dtype(
             gen_tokens=1,
             kv_cache_gb_per_gpu=(pf_toks * kv_per_tok) / 1e9,
             model_weights_gb_per_gpu=weights_gb,
-            cuda_graph_enabled=False,
+            cuda_graph_enabled=graph,
             logits_to_keep=logits_to_keep,
             timing=pf_timing,
             tokens_per_sec_per_gpu=pf_tok_s_gpu,

@@ -1,10 +1,12 @@
 suite_id: quick
-description: "Rapid ~60-90s end-to-end L0->L4 verification (safe on 8-16 GB workstations & 288 GB servers)"
+description: "Rapid end-to-end L0->L4 verification (safe on 8-16 GB workstations & 288 GB servers)"
 stats_overrides:
   warmup_iters: 5
   min_warmup_ms: 50.0
   min_measure_iters: 10
   max_measure_iters: 40
+  max_cold_gpu_iters: 16384
+  repeat_noisy_cold_gpu: true
   min_measure_ms: 100.0
   target_cv_pct: 2.0
   min_cold_cache_buffer_mb: 512
@@ -42,6 +44,7 @@ stages:
     compute_waterfall: true
   l4_llm:
     enabled: true
+    adaptive_batch: true
     run_training: true
     run_inference: true
     dp_modes: [single_gpu, ddp]

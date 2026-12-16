@@ -7,15 +7,19 @@ from bench.core.models import (
     BatchRow,
     BenchmarkRunBundle,
     InferRow,
-    L1MicroResult,
     L3RooflineResult,
+    TrainRow,
 )
+from bench.probe.isa_table import dense_tflops_at_clock
 from bench.reporting.metrics import (
     collective_latency,
+    cpu_peak_label,
     cpu_triad_gbps,
+    host_cpu_usage,
     operator_latency,
     operator_throughput,
     size_label,
+    training_phases,
 )
 from bench.reporting.metrics import format_metric as _fmt
 from bench.reporting.step_time import step_time_components
@@ -30,6 +34,11 @@ REPORT_GLOSSARY = {
         "CPU STREAM and GPU BabelStream compute a[i] = b[i] + 3 × c[i]. Each element costs "
         "two reads and one write (24 bytes for CPU FP64, 12 for GPU FP32). We calculate GB/s "
         "from logical bytes and elapsed time, not physical traffic from hardware counters."
+    ),
+    "Measured training phases": (
+        "Forward includes gradient reset. Forward and backward sum all micro-batches per update. "
+        "Values are separate medians on rank 0 in ms. Distributed step latency uses the slowest "
+        "rank per update. Phase medians need not sum to the reported step median."
     ),
     "B / S / GA": (
         "B is the batch size per device (micro-batch in training). S is the sequence or context "
@@ -73,7 +82,11 @@ def inference_prediction(l3: L3RooflineResult | None, row: InferRow) -> str:
     if prediction is None or row.timing.p50_ms <= 0:
         return "n/a"
     error_pct = prediction.error_pct(row.timing.p50_ms)
-    note = " (no L2 shape coverage)" if prediction.uses_l2_projections is False else ""
+    note = ""
+    if prediction.uses_l2_projections is False:
+        note = " (no L2 shape coverage)"
+    elif prediction.l2_projections_converged is False:
+        note = " (L2 timing target missed)"
     return f"{prediction.predicted_ms:.2f} ms / {error_pct:+.1f}%{note}"
 
 
@@ -83,14 +96,22 @@ def batch_kind(row: BatchRow) -> str:
 
 def batch_label(row: BatchRow) -> str:
     """Shared L4 table label, including searches that stopped on a preset."""
+    label = batch_kind(row)
+    if isinstance(row, InferRow):
+        label += " · graph replay" if row.cuda_graph_enabled else " · eager"
+    elif isinstance(row, TrainRow):
+        if row.adamw_impl:
+            label += f" · AdamW {row.adamw_impl}"
+        if row.fp8_linear_compiled:
+            label += " · compiled FP8 linear"
+        elif row.compiled:
+            label += " · compiled model"
     search = row.batch_search
     if search is None:
-        return batch_kind(row)
+        return label
     target = search.target_batch if search.target_batch is not None else "n/a"
     tested = ",".join(map(str, search.tested_batches))
-    return (
-        f"{batch_kind(row)} · stop: {search.stop_reason}; est. target B={target}; tested B={tested}"
-    )
+    return f"{label} · stop: {search.stop_reason}; est. target B={target}; tested B={tested}"
 
 
 GEMM_HEADERS = (
@@ -99,27 +120,39 @@ GEMM_HEADERS = (
     "M × N × K",
     "MiB",
     "TFLOP/s",
+    "Fastest sample TFLOP/s",
     "CV",
     "Timed ms",
-    "MHz",
+    "MHz (ticks)",
+    "Clock estimate TFLOP/s",
     "W",
     "Sweep stop",
 )
 GEMM_NOTE = (
     "M is the token count; N and K are the output and input widths. MiB counts logical inputs, "
-    "scales and output, not device traffic or TLB misses. MHz uses clock snapshots around each test. "
+    "scales and output. The clock estimate multiplies reported units, FLOPs per cycle and "
+    "median MHz during the trial including warmup. With fewer than two ticks, MHz uses "
+    "boundary snapshots and the estimate is unavailable. "
+    "The highest median throughput sets MAMF. The fastest sample can average several calls. "
     "Only the fixed-N,K series tests for a plateau."
 )
 
 
-def gemm_rows(l1: L1MicroResult | None) -> list[list[str]]:
+def gemm_rows(bundle: BenchmarkRunBundle) -> list[list[str]]:
     rows: list[list[str]] = []
+    l1 = bundle.l1
     if l1 is None or l1.gpu is None:
         return rows
+    gpu = bundle.l0.gpus[0] if bundle.l0.gpus else None
     for dtype, sweep in l1.gpu.mamf_sweeps.items():
         b = DTYPE_EFFECTIVE_BYTES[dtype]
         for sample in sweep.samples:
             m, n, k = sample.shape
+            estimate = None
+            if gpu and sample.clock_samples >= 2:
+                estimate = dense_tflops_at_clock(
+                    gpu.vendor, gpu.arch_code, gpu.reported_sm_cu_count, sample.sm_clock_mhz
+                ).get(dtype)
             footprint = (m * k + n * k) * b + m * n * max(2.0, b)
             rows.append(
                 [
@@ -128,11 +161,13 @@ def gemm_rows(l1: L1MicroResult | None) -> list[list[str]]:
                     f"{m} × {n} × {k}",
                     f"{footprint / 2**20:.1f}",
                     f"{sample.tflops:.2f}",
+                    _fmt(sample.fastest_sample_tflops, ".2f"),
                     f"{sample.timing.cv_pct:.2f}%",
                     f"{sample.timing.measured_ms:.1f}",
-                    _fmt(sample.sm_clock_mhz, ".0f"),
+                    f"{_fmt(sample.sm_clock_mhz, '.0f')} ({sample.clock_samples})",
+                    _fmt(estimate, ".2f"),
                     _fmt(sample.power_watts, ".0f"),
-                    sweep.stop_reason,
+                    sweep.stop_reason if (n, k) == sweep.fixed_nk else "—",
                 ]
             )
     return rows
@@ -172,6 +207,7 @@ def generate_markdown_report(bundle: BenchmarkRunBundle) -> str:
         f"| Host and OS | `{fp.hostname}` · `{fp.os_release}` · kernel `{fp.kernel_version}` |",
         f"| BIOS and NUMA | BIOS `{fp.bios_vendor or 'n/a'} {fp.bios_version or ''}` · NPS `{fp.nps_mode or 'n/a'}` · NUMA nodes `{cpu.numa_nodes}` · ACS bridges `{len(fp.pcie_acs_enabled_bridges)}` |",
         f"| CPU Policy | governor `{fp.cpu_governor or 'n/a'}` · `numa_balancing={fp.numa_balancing if fp.numa_balancing is not None else 'n/a'}` · THP `{fp.thp_enabled or 'n/a'}` |",
+        f"| Median host CPU usage by stage | {host_cpu_usage(bundle.telemetry)} |",
         f"| GPU Driver and Runtime | driver `{fp.gpu_driver_version or 'n/a'}` · toolkit `{fp.runtime_toolkit_version or 'n/a'}` · fabric `{fp.p2p_fabric_type or 'n/a'}` |",
         f"| Python and Libraries | Python `{fp.python_version}` · PyTorch `{fp.torch_version or 'n/a'}` · Triton `{fp.triton_version or 'n/a'}` · Liger `{fp.liger_version or 'n/a'}` · TorchAO `{fp.torchao_version or 'n/a'}` |",
     ]
@@ -193,9 +229,9 @@ def generate_markdown_report(bundle: BenchmarkRunBundle) -> str:
                 "",
                 "## 2. Empirical Hardware Ceilings (L1 Self-Baseline)",
                 "",
-                "| Subsystem | Metric | L0 Dynamic Peak | L1 Measured |",
+                "| Subsystem | Metric | L0 Spec | L1 Measured |",
                 "| --- | --- | --- | --- |",
-                f"| CPU Memory | System STREAM Triad | {_fmt(cpu.derived_mem_bw_spec_gbps, '.1f', ' GB/s')} | **{_fmt(cpu_triad_gbps(l1), '.1f', ' GB/s')}** |",
+                f"| CPU Memory | System STREAM Triad | {cpu_peak_label(cpu)} | **{_fmt(cpu_triad_gbps(l1), '.1f', ' GB/s')}** |",
             ]
         )
         for dt, tf in sorted(l1.cpu.compute_tflops.items()):
@@ -234,7 +270,7 @@ def generate_markdown_report(bundle: BenchmarkRunBundle) -> str:
                 f"| Thermal and ECC | `{st.duration_seconds:.0f}s` Coupled Tensor+Memory Burn | `<=3.5%` droop | droop **{_fmt(st.clock_droop_pct, '+.2f', '%')}** · max temp `{_fmt(st.max_temp_c, '.1f', ' C')}` · ECC `{st.ecc_new_uncorrected}` |"
             )
 
-        if samples := gemm_rows(l1):
+        if samples := gemm_rows(bundle):
             lines.extend(
                 [
                     "",
@@ -330,8 +366,8 @@ def generate_markdown_report(bundle: BenchmarkRunBundle) -> str:
                     "",
                     "### Training: Single-GPU vs. DP=N Data-Parallel Scaling",
                     "",
-                    "| Parallel Mode | Dtype | Shape (B, S, GA) | Activation checkpointing | Time / Micro-Step | Step CV | Tok/s/GPU | Node Tok/s | Empirical-MFU | Spec-MFU | Weak-Scaling | Exposed Comm |",
-                    "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+                    "| Parallel Mode | Dtype | Shape (B, S, GA) | Activation checkpointing | Time / Micro-Step | Forward / Backward / AdamW (ms per step) | Step CV | Tok/s/GPU | Node Tok/s | Empirical-MFU | Spec-MFU | Weak-Scaling | Exposed Comm |",
+                    "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
                 ]
             )
             for tr in bundle.l4.train_rows:
@@ -343,13 +379,13 @@ def generate_markdown_report(bundle: BenchmarkRunBundle) -> str:
                 ws = _fmt(tr.weak_scaling_efficiency_pct, ".1f", "%")
                 ec = _fmt(tr.exposed_comm_ms, "+.2f" if tr.world_size > 1 else ".2f", " ms")
                 lines.append(
-                    f"| `{pm}` | `{tr.dtype}` | `({tr.micro_batch_size}, {tr.seq_len}, {tr.grad_accum_steps})` {batch_label(tr)} | {'yes' if tr.checkpointed else 'no'} | {tr.time_per_micro_step_ms:.2f} ms | {tr.timing.cv_pct:.2f}% | **{tr.tokens_per_sec_per_gpu:,.1f}** | **{tr.tokens_per_sec_node:,.1f}** | **{_fmt(tr.empirical_mfu_pct, '.1f', '%')}** | {_fmt(tr.spec_mfu_pct, '.1f', '%')} | **{ws}** | {ec} |"
+                    f"| `{pm}` | `{tr.dtype}` | `({tr.micro_batch_size}, {tr.seq_len}, {tr.grad_accum_steps})` {batch_label(tr)} | {'yes' if tr.checkpointed else 'no'} | {tr.time_per_micro_step_ms:.2f} ms | {training_phases(tr)} | {tr.timing.cv_pct:.2f}% | **{tr.tokens_per_sec_per_gpu:,.1f}** | **{tr.tokens_per_sec_node:,.1f}** | **{_fmt(tr.empirical_mfu_pct, '.1f', '%')}** | {_fmt(tr.spec_mfu_pct, '.1f', '%')} | **{ws}** | {ec} |"
                 )
         if bundle.l4.infer_rows:
             lines.extend(
                 [
                     "",
-                    "### Inference: Prefill (TTFT) and Graph-Captured Decode (TPOT)",
+                    "### Inference: Prefill (TTFT) and Decode (TPOT)",
                     "",
                     "| Phase | Dtype (KV) | Batch x Context | TTFT / TPOT (p50 / p99) | CV | L3 / Error | Tok/s/GPU | Node Tok/s | Empirical Efficiency |",
                     "| --- | --- | --- | --- | --- | --- | --- | --- | --- |",
@@ -373,7 +409,7 @@ def generate_markdown_report(bundle: BenchmarkRunBundle) -> str:
             lines.extend(
                 [
                     "",
-                    "| Dtype | Empirical MAMF | Empirical BW | Empirical Ridge (AI*) | L0 Dynamic Ridge |",
+                    "| Dtype | Empirical MAMF | Empirical BW | Empirical Ridge (AI*) | L0 Spec Ridge |",
                     "| --- | --- | --- | --- | --- |",
                 ]
             )

@@ -7,6 +7,7 @@ import os
 import time
 from collections.abc import Callable
 from pathlib import Path
+from statistics import median
 
 import numpy as np
 import torch
@@ -44,7 +45,25 @@ def _discover_numa_cpulists(fallback_logical: int) -> dict[str, list[int]]:
             continue
     if not nodes:
         nodes["numa_0"] = list(range(max(1, fallback_logical)))
-    return nodes
+    allowed = os.sched_getaffinity(0) if hasattr(os, "sched_getaffinity") else None
+    physical: dict[str, list[int]] = {}
+    seen: set[str] = set()
+    for node, cpus in nodes.items():
+        for cpu in cpus:
+            if allowed is not None and cpu not in allowed:
+                continue
+            try:
+                siblings = (
+                    Path(f"/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list")
+                    .read_text()
+                    .strip()
+                )
+            except OSError:
+                siblings = str(cpu)
+            if siblings not in seen:
+                seen.add(siblings)
+                physical.setdefault(node, []).append(cpu)
+    return physical or {"numa_0": sorted(allowed or {0})}
 
 
 def _fallback_stream_torch(n_elems: int, iters: int) -> tuple[float, float, float, float]:
@@ -56,10 +75,10 @@ def _fallback_stream_torch(n_elems: int, iters: int) -> tuple[float, float, floa
     two_gb = (2.0 * bytes_one) * 1.0e-9
     three_gb = (3.0 * bytes_one) * 1.0e-9
 
-    best_copy = 1e30
-    best_scale = 1e30
-    best_add = 1e30
-    best_triad = 1e30
+    copy_times: list[float] = []
+    scale_times: list[float] = []
+    add_times: list[float] = []
+    triad_times: list[float] = []
     for k in range(max(2, iters + 1)):
         t0 = time.perf_counter()
         c.copy_(a)
@@ -78,16 +97,16 @@ def _fallback_stream_torch(n_elems: int, iters: int) -> tuple[float, float, floa
         dt_triad = time.perf_counter() - t0
 
         if k > 0:
-            best_copy = min(best_copy, dt_copy)
-            best_scale = min(best_scale, dt_scale)
-            best_add = min(best_add, dt_add)
-            best_triad = min(best_triad, dt_triad)
+            copy_times.append(dt_copy)
+            scale_times.append(dt_scale)
+            add_times.append(dt_add)
+            triad_times.append(dt_triad)
 
     return (
-        two_gb / best_copy if best_copy > 0 else 0.0,
-        two_gb / best_scale if best_scale > 0 else 0.0,
-        three_gb / best_add if best_add > 0 else 0.0,
-        three_gb / best_triad if best_triad > 0 else 0.0,
+        two_gb / median(copy_times),
+        two_gb / median(scale_times),
+        three_gb / median(add_times),
+        three_gb / median(triad_times),
     )
 
 
@@ -339,30 +358,35 @@ def run_cpu_microbench(cfg: BenchmarkConfig, l0: L0ProbeResult) -> CpuMicroResul
         15_000_000 if is_quick else 30_000_000,
     )
 
-    # 2. Full-socket & per-NUMA STREAM memory bandwidth (array size > 2x L3 cache)
+    # 2. Aim for 4.5 times aggregate LLC across the three FP64 arrays.
     l3_bytes = l0.cpu.l3_cache_bytes or (32 * 1024 * 1024)
     free_ram = max(256 * 1024 * 1024, l0.cpu.free_ram_bytes)
     desired_arr_bytes = max(64 * 1024 * 1024, int(l3_bytes * 1.5))
-    arr_bytes = min(desired_arr_bytes, 256 * 1024 * 1024, int(free_ram * 0.08))
+    arr_bytes = min(desired_arr_bytes, 2 * 1024**3, int(free_ram * 0.08))
     n_doubles = max(1024 * 1024, (arr_bytes // 8 // 64) * 64)
-    stream_iters = 3 if is_quick else 6
+    stream_iters = 5 if is_quick else 9
 
     numa_map = _discover_numa_cpulists(logical_cpus)
     per_numa_triad: dict[str, float] = {}
 
+    cores = [cpu for cpus in numa_map.values() for cpu in cpus]
     if cpu_ext is not None:
-        rates = cpu_ext.run_stream_benchmark(n_doubles, stream_iters, phys_cores, [])
-        copy_gbps, scale_gbps, add_gbps, triad_gbps = (float(x) for x in rates)
+        rates, stream_threads = cpu_ext.run_stream_benchmark(
+            n_doubles, stream_iters, len(cores), cores
+        )
+        copy_gbps, scale_gbps, add_gbps, triad_gbps = rates
         if len(numa_map) == 1:
             only_key = next(iter(numa_map))
             per_numa_triad[only_key] = round(triad_gbps, 2)
         else:
             per_node_elems = max(1024 * 1024, n_doubles // len(numa_map))
             for node_key, cpu_list in numa_map.items():
-                n_thr = max(1, min(len(cpu_list), phys_cores // max(1, len(numa_map))))
-                nrates = cpu_ext.run_stream_benchmark(per_node_elems, 3, n_thr, cpu_list)
-                per_numa_triad[node_key] = round(float(nrates[3]), 2)
+                nrates, _ = cpu_ext.run_stream_benchmark(
+                    per_node_elems, stream_iters, len(cpu_list), cpu_list
+                )
+                per_numa_triad[node_key] = round(nrates[3], 2)
     else:
+        stream_threads = torch.get_num_threads()
         copy_gbps, scale_gbps, add_gbps, triad_gbps = _fallback_stream_torch(
             n_doubles, stream_iters
         )
@@ -401,6 +425,8 @@ def run_cpu_microbench(cfg: BenchmarkConfig, l0: L0ProbeResult) -> CpuMicroResul
         stream_copy_gbps=round(copy_gbps, 2),
         stream_scale_gbps=round(scale_gbps, 2),
         stream_add_gbps=round(add_gbps, 2),
+        stream_array_bytes=n_doubles * 8,
+        stream_threads=stream_threads,
         stream_triad_gbps=round(triad_gbps, 2),
         per_numa_triad_gbps=per_numa_triad,
         cache_latency_ladder_ns=ladder_ns,

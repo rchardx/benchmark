@@ -1,15 +1,18 @@
-"""Unit tests for Wave-1 configuration, YAML presets, core models, timer, and scratch manager."""
+"""Configuration, resource isolation, timing and result contracts."""
 
 from __future__ import annotations
 
 import os
 import signal
 import tempfile
+from collections.abc import Callable, Iterator
 from contextlib import nullcontext
+from itertools import repeat
 from pathlib import Path
 from unittest.mock import Mock, patch
 
 import pytest
+import torch
 
 from bench.config import (
     BenchmarkConfig,
@@ -210,118 +213,177 @@ def test_scratch_manager_isolates_mounts_on_interruption(tmp_path: Path) -> None
     assert not list(tmp_path.iterdir())
 
 
-def test_timer_and_cold_cache_sizing() -> None:
-    # Verify MI355X 256 MiB MALL -> >= 1024 MiB cold-cache eviction buffer
-    mall_256m = 256 * 1024 * 1024
-    buf_bytes = compute_cold_cache_buffer_bytes(
-        min_buffer_mb=1024, llc_multiplier=4.0, detected_llc_bytes=mall_256m
-    )
-    assert buf_bytes >= 1024 * 1024 * 1024
-
-    stats = StatisticalRigorConfig(
-        warmup_iters=2,
-        min_warmup_ms=5.0,
-        min_measure_iters=5,
-        max_measure_iters=15,
-        min_measure_ms=10.0,
-        target_cv_pct=5.0,
-        flush_llc_cache=True,
-        min_cold_cache_buffer_mb=16,
-    )
-    acc = 0
-
-    def _work() -> None:
-        nonlocal acc
-        acc += sum(range(2000))
-
-    summary_cpu = benchmark_callable(_work, stats=stats, device="cpu")
-    assert summary_cpu.iters >= 5
-    assert summary_cpu.p50_ms > 0.0
-    assert summary_cpu.min_ms <= summary_cpu.p50_ms <= summary_cpu.max_ms
-
-    import torch
-
-    if torch.cuda.is_available():
-        a = torch.randn(512, 512, device="cuda", dtype=torch.bfloat16)
-        b = torch.randn(512, 512, device="cuda", dtype=torch.bfloat16)
-        pool = RotatingBufferPool(b, min_pool_bytes=8 * 1024 * 1024)
-        assert len(pool) >= 2
-        summary_gpu = benchmark_callable(
-            lambda: torch.matmul(a, pool.next()), stats=stats, device="cuda:0"
-        )
-        assert summary_gpu.iters >= 5
-        assert summary_gpu.p50_ms > 0.0
-        summary_graph = benchmark_callable(
-            lambda: torch.matmul(a, b),
-            stats=stats,
-            device="cuda:0",
-            use_cudagraph=True,
-        )
-        assert summary_graph.p50_ms > 0.0
-
-
 @pytest.mark.parametrize(
-    ("call_ms", "batch_repeats", "cold", "repeats", "samples"),
-    [
-        (0.125, True, False, 32, 4),  # short kernel: 4 ms per event pair
-        (8.0, True, False, 1, 4),  # slow kernel: still require four samples
-        (1 / 128, True, False, 256, 8),  # repeat cap: collect more samples for duration
-        (0.001, True, False, 256, 9),  # stop at the sample cap even below duration
-        (0.125, False, False, 1, 9),  # stateful callers do not opt in
-        (0.125, True, True, 1, 9),  # never reuse warmed data between evictions
-    ],
+    ("cache_mib", "free_mib", "expected_mib"),
+    [(126, None, 1024), (256, None, 1024), (512, None, 2048), (256, 1000, 200)],
 )
-def test_gpu_event_sampling(
-    monkeypatch: pytest.MonkeyPatch,
-    call_ms: float,
-    batch_repeats: bool,
-    cold: bool,
-    repeats: int,
-    samples: int,
+def test_eviction_buffer_respects_llc_and_available_memory(
+    cache_mib: int, free_mib: int | None, expected_mib: int
 ) -> None:
-    """Model GPU time by counting launches; no GPU or wall-clock sleeps required."""
-    import torch
+    mib = 1024**2
+    assert (
+        compute_cold_cache_buffer_bytes(
+            detected_llc_bytes=cache_mib * mib,
+            free_mem_bytes=free_mib * mib if free_mib else None,
+        )
+        == expected_mib * mib
+    )
 
-    calls = 0
 
-    def work() -> None:
-        nonlocal calls
-        calls += 1
+@pytest.fixture
+def timing_budget() -> StatisticalRigorConfig:
+    return StatisticalRigorConfig(
+        warmup_iters=2,
+        min_warmup_ms=0,
+        min_measure_iters=4,
+        max_measure_iters=9,
+        min_measure_ms=16,
+        min_cold_cache_buffer_mb=16,
+        repeat_noisy_cold_gpu=True,
+    )
+
+
+def test_cpu_latency_distribution(timing_budget: StatisticalRigorConfig) -> None:
+    summary = benchmark_callable(lambda: sum(range(2000)), stats=timing_budget)
+    assert timing_budget.min_measure_iters <= summary.iters <= timing_budget.max_measure_iters
+    assert 0 < summary.min_ms <= summary.p50_ms <= summary.p99_ms <= summary.max_ms
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="A GPU is required")
+def test_device_events_and_graph_replay(timing_budget: StatisticalRigorConfig) -> None:
+    a, b = torch.randn(2, 512, 512, device="cuda", dtype=torch.bfloat16)
+    pool = RotatingBufferPool(b, min_pool_bytes=8 * 1024**2)
+    assert len(pool) >= 2
+    cold = benchmark_callable(
+        lambda: torch.matmul(a, pool.next()), stats=timing_budget, device="cuda:0"
+    )
+    graph = benchmark_callable(
+        lambda: torch.matmul(a, b), stats=timing_budget, device="cuda:0", use_cudagraph=True
+    )
+    for summary in (cold, graph):
+        assert summary.iters >= timing_budget.min_measure_iters
+        assert summary.p50_ms > 0 and summary.repeats_per_sample == 1
+
+
+type EventTimer = Callable[[StatisticalRigorConfig, Iterator[float], bool], TimingSummary]
+
+
+@pytest.fixture
+def event_timer(monkeypatch: pytest.MonkeyPatch) -> EventTimer:
+    """Advance a simulated device clock on each launch, including warmups and eviction."""
+    now = 0.0
 
     class Event:
         def __init__(self, *, enable_timing: bool) -> None:
             assert enable_timing
 
         def record(self) -> None:
-            self.timestamp = calls
+            self.timestamp = now
 
         def elapsed_time(self, end: Event) -> float:
-            return (end.timestamp - self.timestamp) * call_ms
+            return end.timestamp - self.timestamp
 
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "device", nullcontext)
     monkeypatch.setattr(torch.cuda, "Event", Event)
     monkeypatch.setattr(torch.cuda, "synchronize", lambda dev: None)
-    stats = StatisticalRigorConfig(
-        warmup_iters=2,
-        min_warmup_ms=0,
-        min_measure_iters=4,
-        max_measure_iters=9,
-        min_measure_ms=16,
-        adaptive_cv_stop=batch_repeats,
-        flush_llc_cache=cold,
+
+    def measure(
+        stats: StatisticalRigorConfig, durations: Iterator[float], batch: bool
+    ) -> TimingSummary:
+        calls = evictions = 0
+
+        def flush() -> None:
+            nonlocal evictions, now
+            evictions += 1
+            now += 100
+
+        def launch() -> None:
+            nonlocal calls, now
+            calls += 1
+            assert evictions == (calls if stats.flush_llc_cache else 0)
+            now += next(durations)
+
+        result = benchmark_callable(
+            launch,
+            stats=stats,
+            device="cuda",
+            flusher=Mock(flush=flush) if stats.flush_llc_cache else None,
+            batch_repeats=batch,
+        )
+        assert calls == result.warmup_iters + result.iters * result.repeats_per_sample
+        return result
+
+    return measure
+
+
+@pytest.mark.parametrize(
+    ("call_ms", "batch", "repeats", "samples"),
+    [
+        (0.125, True, 32, 4),
+        (8.0, True, 1, 4),
+        (1 / 128, True, 256, 8),
+        (0.001, True, 256, 9),
+        (0.125, False, 1, 9),
+    ],
+)
+def test_hot_samples_report_per_call_latency(
+    event_timer: EventTimer,
+    timing_budget: StatisticalRigorConfig,
+    call_ms: float,
+    batch: bool,
+    repeats: int,
+    samples: int,
+) -> None:
+    stats = timing_budget.model_copy(update={"flush_llc_cache": False, "max_cold_gpu_iters": 200})
+    result = event_timer(stats, repeat(call_ms), batch)
+    assert result.iters == samples and result.repeats_per_sample == repeats
+    assert result.p50_ms == pytest.approx(call_ms)
+    assert result.measured_ms == pytest.approx(samples * repeats * call_ms)
+    assert result.meets_requirements(stats) == (samples * repeats * call_ms >= stats.min_measure_ms)
+    assert result.cold_trial_p50_ms is None
+
+
+@pytest.mark.parametrize(
+    ("call_ms", "limit", "samples"),
+    [(0.125, None, 9), (0.125, 64, 64), (0.125, 128, 128), (8.0, 128, 4)],
+)
+def test_cold_samples_exclude_eviction_and_never_batch(
+    event_timer: EventTimer,
+    timing_budget: StatisticalRigorConfig,
+    call_ms: float,
+    limit: int | None,
+    samples: int,
+) -> None:
+    stats = timing_budget.model_copy(update={"max_cold_gpu_iters": limit})
+    result = event_timer(stats, repeat(call_ms), True)
+    assert result.iters == samples and result.repeats_per_sample == 1
+    assert result.measured_ms == pytest.approx(samples * call_ms)
+    assert result.meets_requirements(stats) == (samples * call_ms >= stats.min_measure_ms)
+    assert result.cold_trial_p50_ms is None
+
+
+@pytest.mark.parametrize("repeat_noisy", [False, True])
+def test_cold_trial_distribution_includes_every_measured_call(
+    event_timer: EventTimer, timing_budget: StatisticalRigorConfig, repeat_noisy: bool
+) -> None:
+    stats = timing_budget.model_copy(update={"repeat_noisy_cold_gpu": repeat_noisy})
+    warmup = [500.0] * stats.warmup_iters
+    first = [20.0] + [4.0] * (stats.max_measure_iters - 1)
+    second = [5.0] * stats.min_measure_iters if repeat_noisy else []
+    result = event_timer(stats, iter(warmup + first + warmup + second), True)
+    expected = TimingSummary.from_samples_ms(
+        first + second, warmup_iters=len(warmup) * (1 + repeat_noisy)
     )
-    flusher = Mock() if cold else None
-    summary = benchmark_callable(
-        work, stats=stats, device="cuda", flusher=flusher, batch_repeats=batch_repeats
+    assert result.model_dump(exclude={"cold_trial_p50_ms"}) == expected.model_dump(
+        exclude={"cold_trial_p50_ms"}
     )
-    assert summary.iters == samples
-    assert summary.repeats_per_sample == repeats
-    assert summary.p50_ms == pytest.approx(call_ms)
-    assert summary.measured_ms == pytest.approx(samples * repeats * call_ms)
-    assert calls == summary.warmup_iters + samples * repeats
-    if flusher is not None:
-        assert flusher.flush.call_count == samples
+    assert not result.meets_requirements(stats)
+    if repeat_noisy:
+        assert result.cold_trial_p50_ms == (4.0, 5.0)
+        assert result.cold_p50_spread_pct == pytest.approx(200 / 9)
+    else:
+        assert result.cold_p50_spread_pct is None
 
 
 def test_core_result_bundle_roundtrip() -> None:

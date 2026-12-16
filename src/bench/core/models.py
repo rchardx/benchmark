@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Sequence
 from enum import IntEnum
+from statistics import median
 from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 import numpy as np
@@ -65,6 +66,16 @@ class TimingSummary(ResultModel):
     warmup_iters: int = 0
     repeats_per_sample: int = Field(default=1, ge=1)
     straggler_ratio: float | None = None
+
+    cold_trial_p50_ms: tuple[float, float] | None = None
+
+    @property
+    def cold_p50_spread_pct(self) -> float | None:
+        """Absolute difference relative to the midpoint of two cold trials."""
+        if self.cold_trial_p50_ms is None:
+            return None
+        a, b = self.cold_trial_p50_ms
+        return 200 * abs(a - b) / (a + b) if a + b else None
 
     @property
     def measured_ms(self) -> float:
@@ -132,6 +143,9 @@ class CpuSpec(ResultModel):
     total_ram_bytes: int
     free_ram_bytes: int
     isa_flags: list[str] = Field(default_factory=list)
+    memory_channels: int | None = None
+    memory_rate_mts: int | None = None
+    memory_rate_extrapolated: bool = False
     derived_mem_bw_spec_gbps: float | None = None
     derived_dense_tflops_spec: dict[str, float] = Field(default_factory=dict)
 
@@ -240,6 +254,15 @@ class TelemetrySample(ResultModel):
     cpu_util_pct: float | None = None
 
 
+def stage_cpu_usage(samples: Iterable[TelemetrySample]) -> dict[str, tuple[int, float]]:
+    """Return the tick count and median host usage, counting each tick once."""
+    usage: dict[str, list[float]] = defaultdict(list)
+    for sample in samples:
+        if sample.device_index in (-1, 0) and sample.cpu_util_pct is not None:
+            usage[sample.stage].append(sample.cpu_util_pct)
+    return {stage: (len(values), median(values)) for stage, values in usage.items()}
+
+
 class L0ProbeResult(ResultModel):
     timestamp_utc: str
     backend: BackendName
@@ -259,6 +282,8 @@ class L0ProbeResult(ResultModel):
 class CpuMicroResult(ResultModel):
     single_core_ghz: float | None = None
     all_core_sustained_ghz: float | None = None
+    stream_array_bytes: int | None = None
+    stream_threads: int | None = None
     stream_copy_gbps: float | None = None
     stream_scale_gbps: float | None = None
     stream_add_gbps: float | None = None
@@ -276,6 +301,7 @@ class CpuMicroResult(ResultModel):
 class GemmSample(ResultModel):
     shape: tuple[int, int, int]
     timing: TimingSummary
+    clock_samples: int = Field(default=0, ge=0)
     sm_clock_mhz: float | None = None
     power_watts: float | None = None
 
@@ -283,6 +309,12 @@ class GemmSample(ResultModel):
     def tflops(self) -> float:
         m, n, k = self.shape
         return 2 * m * n * k / (self.timing.p50_ms * 1e9)
+
+    @property
+    def fastest_sample_tflops(self) -> float | None:
+        if self.timing.min_ms <= 0:
+            return None
+        return self.tflops * self.timing.p50_ms / self.timing.min_ms
 
 
 class GemmSweep(ResultModel):
@@ -619,6 +651,7 @@ class PredictedWorkloadPoint(ResultModel):
     predicted_ms: float
     dominant_bound: Literal["compute", "memory_bw", "comm", "launch"]
     uses_l2_projections: bool | None = None
+    l2_projections_converged: bool | None = None
 
     def error_pct(self, measured_ms: float) -> float:
         return 100 * (measured_ms - self.predicted_ms) / measured_ms
@@ -709,7 +742,17 @@ def training_step(dtype: str, point: TrainPointSpec | TrainRow) -> TrainingStep:
     return dtype, point.micro_batch_size, point.seq_len, point.grad_accum_steps
 
 
+class TrainingPhases(ResultModel):
+    """Per-step medians on rank zero, accumulated across all micro-batches."""
+
+    forward_ms: float
+    backward_ms: float
+    optimizer_ms: float
+
+
 class TrainRow(BatchRow):
+    phases: TrainingPhases | None = None
+    adamw_impl: Literal["single", "foreach", "fused"] | None = None
     checkpointed: bool = False
     model_id: str = "qwen3_1_7b"
     dtype: str
@@ -736,6 +779,7 @@ class TrainRow(BatchRow):
     tokens_per_joule: float | None = None
     liger_enabled: bool = False
     compiled: bool = False
+    fp8_linear_compiled: bool = False
 
     @property
     def regime_key(self) -> str:
@@ -811,7 +855,17 @@ class L4LLMResult(ResultModel):
     @property
     def waterfall_rows(self) -> dict[str, TrainRow]:
         """A stored waterfall can describe only one measurement per training regime."""
-        return unique_by(self.train_rows, lambda row: row.regime_key)
+        sizes: dict[str, set[int]] = defaultdict(set)
+        for row in self.train_rows:
+            sizes[row.regime_key].add(row.world_size)
+        return unique_by(
+            self.train_rows,
+            lambda row: (
+                f"{row.regime_key}_w{row.world_size}"
+                if len(sizes[row.regime_key]) > 1
+                else row.regime_key
+            ),
+        )
 
     @property
     def best_training(self) -> TrainRow | None:

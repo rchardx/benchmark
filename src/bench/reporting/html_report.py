@@ -38,11 +38,14 @@ from bench.reporting.markdown_report import (
 )
 from bench.reporting.metrics import (
     collective_latency,
+    cpu_peak_label,
     cpu_triad_gbps,
+    host_cpu_usage,
     operator_latency,
     operator_throughput,
     percent_of_peak,
     size_label,
+    training_phases,
 )
 from bench.reporting.metrics import format_metric as _fmt
 from bench.reporting.step_time import step_time_components
@@ -469,7 +472,7 @@ def build_training_figure(bundle: BenchmarkRunBundle) -> go.Figure:
                 entries.append(("GPU BabelStream Triad (vs. L0 spec BW)", v))
         v = percent_of_peak(cpu_triad_gbps(l1), l0.cpu.derived_mem_bw_spec_gbps)
         if v is not None:
-            entries.append(("CPU STREAM Triad (vs. L0 spec BW)", v))
+            entries.append((f"CPU STREAM Triad (vs. {cpu_peak_label(l0.cpu)})", v))
     if bundle.l2 is not None:
         gemm_eff = [
             op.kernel_efficiency_pct
@@ -855,7 +858,11 @@ def _kpi_cards(bundle: BenchmarkRunBundle) -> str:
             (
                 "CPU STREAM Triad",
                 f"{cpu_bw:.1f} GB/s",
-                f"{_fmt(percent_of_peak(cpu_bw, l0.cpu.derived_mem_bw_spec_gbps), '.0f', '%')} of L0 spec",
+                (
+                    f"{percent_of_peak(cpu_bw, l0.cpu.derived_mem_bw_spec_gbps):.0f}% of {cpu_peak_label(l0.cpu)}"
+                    if l0.cpu.derived_mem_bw_spec_gbps
+                    else "L0 memory rate unavailable"
+                ),
             )
         )
     else:
@@ -987,6 +994,7 @@ def _fingerprint_table(bundle: BenchmarkRunBundle) -> str:
             "CPU policy",
             f"governor {fp.cpu_governor or 'n/a'} · numa_balancing {fp.numa_balancing if fp.numa_balancing is not None else 'n/a'} · THP {fp.thp_enabled or 'n/a'}",
         ],
+        ["Median host CPU usage by stage", host_cpu_usage(bundle.telemetry)],
         [
             "GPU driver and runtime",
             f"driver {fp.gpu_driver_version or 'n/a'} · toolkit {fp.runtime_toolkit_version or 'n/a'} · fabric {fp.p2p_fabric_type or 'n/a'}",
@@ -1022,7 +1030,7 @@ def _ceilings_table(bundle: BenchmarkRunBundle) -> str:
     if l1 is None:
         return _table(
             "tbl-l1-ceilings",
-            ["Subsystem", "Metric", "L0 Dynamic Peak", "L1 Measured", "Efficiency"],
+            ["Subsystem", "Metric", "L0 Spec", "L1 Measured", "Efficiency"],
             [],
         )
     cpu = l0.cpu
@@ -1031,7 +1039,7 @@ def _ceilings_table(bundle: BenchmarkRunBundle) -> str:
         [
             "CPU",
             "STREAM Triad",
-            _fmt(cpu.derived_mem_bw_spec_gbps, ".1f", " GB/s"),
+            cpu_peak_label(cpu),
             _fmt(cpu_bw, ".1f", " GB/s"),
             _pct_bar(percent_of_peak(cpu_bw, cpu.derived_mem_bw_spec_gbps)),
         ],
@@ -1144,7 +1152,7 @@ def _ceilings_table(bundle: BenchmarkRunBundle) -> str:
         )
     return _table(
         "tbl-l1-ceilings",
-        ["Subsystem", "Metric", "L0 Dynamic Peak", "L1 Measured", "Efficiency"],
+        ["Subsystem", "Metric", "L0 Spec", "L1 Measured", "Efficiency"],
         rows,
     )
 
@@ -1174,23 +1182,25 @@ def _l4_headline_table(bundle: BenchmarkRunBundle) -> str:
                     f"{r.time_per_micro_step_ms:.2f} ms / micro-step",
                     f"{r.timing.cv_pct:.2f}%",
                     f"{r.tokens_per_sec_per_gpu:,.0f} tok/s/GPU",
-                    _pct_bar(r.empirical_mfu_pct),
+                    _Raw(f"Emp-MFU {_pct_bar(r.empirical_mfu_pct)}"),
+                    training_phases(r),
                 ]
             )
         for phase, dtype in dict.fromkeys((r.phase, r.dtype) for r in bundle.l4.infer_rows):
             ir = bundle.l4.headline_inference(phase, dtype)
             if ir is None:
                 continue
-            _, eff = ir.empirical_efficiency
+            eff_name, eff = ir.empirical_efficiency
             rows.append(
                 [
                     phase.capitalize(),
-                    f"{ir.dtype.upper()} B={ir.batch_size} S={ir.seq_or_context_len} ({batch_kind(ir)})",
+                    f"{ir.dtype.upper()} B={ir.batch_size} S={ir.seq_or_context_len} ({batch_kind(ir)}, {'graph replay' if ir.cuda_graph_enabled else 'eager'})",
                     "n/a",
                     f"{ir.latency_metric} {ir.timing.p50_ms:.3f} ms",
                     f"{ir.timing.cv_pct:.2f}%",
                     f"{ir.tokens_per_sec_node:,.0f} tok/s (node)",
-                    _pct_bar(eff),
+                    _Raw(f"{eff_name} {_pct_bar(eff)}"),
+                    "—",
                 ]
             )
     return _table(
@@ -1203,6 +1213,7 @@ def _l4_headline_table(bundle: BenchmarkRunBundle) -> str:
             "CV",
             "Throughput",
             "Empirical Efficiency",
+            "Forward / Backward / AdamW (ms per step)",
         ],
         rows,
     )
@@ -1483,6 +1494,7 @@ def _workload_tables(bundle: BenchmarkRunBundle) -> str:
             r.dtype,
             f"{r.micro_batch_size} / {r.seq_len} / {r.grad_accum_steps}",
             batch_label(r),
+            training_phases(r),
             "yes" if r.checkpointed else "no",
             f"{r.timing.p50_ms:.2f}",
             f"{r.timing.p95_ms:.2f}",
@@ -1528,6 +1540,7 @@ def _workload_tables(bundle: BenchmarkRunBundle) -> str:
                 "Dtype",
                 "B / S / GA",
                 "Batch search",
+                "Forward / Backward / AdamW (ms per step)",
                 "Activation checkpointing",
                 "p50 (ms)",
                 "p95 (ms)",
@@ -1647,11 +1660,11 @@ def generate_html_report(bundle: BenchmarkRunBundle) -> str:
         + _section(
             "L0 Environment and Confounding-Variable Fingerprint", _fingerprint_table(bundle)
         )
-        + _section("L1 Hardware Ceilings (Measured vs. L0 Dynamic Peak)", _ceilings_table(bundle))
+        + _section("L1 Hardware Ceilings (Measured vs. L0 Spec)", _ceilings_table(bundle))
         + _section("L1 Memory Hierarchy Latency Scorecard", _latency_table(bundle.l1))
         + _section("L4 Qwen3-1.7B Headline Results", _l4_headline_table(bundle))
     )
-    samples = gemm_rows(bundle.l1)
+    samples = gemm_rows(bundle)
     sweep_table = (
         _section(
             "L1 GEMM Shape Sweep", f"<p>{GEMM_NOTE}</p>" + _table("tbl-gemm", GEMM_HEADERS, samples)

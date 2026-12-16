@@ -10,12 +10,14 @@
 #endif
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <random>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #ifdef _OPENMP
@@ -38,7 +40,7 @@ struct ScopedCpuPin {
     bool had_prev{false};
 
     explicit ScopedCpuPin(int cpu_id) {
-        if (cpu_id < 0) {
+        if (cpu_id < 0 || cpu_id >= CPU_SETSIZE) {
             return;
         }
         CPU_ZERO(&prev_mask);
@@ -60,20 +62,6 @@ struct ScopedCpuPin {
     explicit ScopedCpuPin(int cpu_id) { (void)cpu_id; }
 #endif
 };
-
-inline void pin_current_thread_to_cpu(int cpu_id) {
-#if defined(__linux__)
-    if (cpu_id < 0) {
-        return;
-    }
-    cpu_set_t mask;
-    CPU_ZERO(&mask);
-    CPU_SET(cpu_id, &mask);
-    sched_setaffinity(0, sizeof(mask), &mask);
-#else
-    (void)cpu_id;
-#endif
-}
 
 // Estimate GHz from a serial register-add chain, assuming one cycle per add.
 // Repeated immediate increments can be folded, so their rate need not track
@@ -137,7 +125,7 @@ double measure_cpu_freq_ghz(int num_threads, int64_t loop_iters) {
     return sum / static_cast<double>(num_threads);
 }
 
-std::vector<double> run_stream_benchmark(
+std::pair<std::array<double, 4>, int> run_stream_benchmark(
     int64_t n_elems,
     int iters,
     int num_threads,
@@ -156,160 +144,119 @@ std::vector<double> run_stream_benchmark(
         std::free(raw_a);
         std::free(raw_b);
         std::free(raw_c);
-        return {0.0, 0.0, 0.0, 0.0};
+        return {};
     }
 
     auto* a = static_cast<double*>(raw_a);
     auto* b = static_cast<double*>(raw_b);
     auto* c = static_cast<double*>(raw_c);
 
-#if defined(__linux__)
-    cpu_set_t saved_full_mask{};
-    const bool has_saved_mask =
-        (sched_getaffinity(0, sizeof(saved_full_mask), &saved_full_mask) == 0);
-#endif
-
-#ifdef _OPENMP
-    if (num_threads > 0) {
-        omp_set_num_threads(num_threads);
-    }
-#endif
-
-#pragma omp parallel
+    using Clock = std::chrono::steady_clock;
+    Clock::time_point start;
+    const int runs = std::max(1, iters);
+    std::vector<double> times[4];
+    const double scalar = 3.0;
+    int team_size = 1;
+    // Keep first touch and all four operations on the same pinned team.
+#pragma omp parallel num_threads(num_threads)
     {
 #ifdef _OPENMP
-        if (!allowed_cpus.empty()) {
-            const int tid = omp_get_thread_num();
-            const int cpu = allowed_cpus[static_cast<size_t>(tid) % allowed_cpus.size()];
-            pin_current_thread_to_cpu(cpu);
+        const int tid = omp_get_thread_num();
+        if (tid == 0) {
+            team_size = omp_get_num_threads();
         }
+        ScopedCpuPin pin(allowed_cpus.empty() ? -1 : allowed_cpus[tid % allowed_cpus.size()]);
 #endif
 #pragma omp for schedule(static)
-        for (int64_t i = 0; i < n_elems; ++i) {
-            a[i] = 1.0;
-            b[i] = 2.0;
-            c[i] = 0.0;
+        for (int64_t i = 0; i < n_elems; i += 8) {
+            for (int j = 0; j < 8; ++j) {
+                a[i + j] = 1.0;
+                b[i + j] = 2.0;
+                c[i + j] = 0.0;
+            }
+        }
+
+        auto measure = [&](int pass, int op, auto kernel) {
+#pragma omp single
+            { start = Clock::now(); }
+#pragma omp for schedule(static) nowait
+            for (int64_t i = 0; i < n_elems; i += 8) {
+                kernel(i);
+            }
+#if defined(__AVX512F__)
+            _mm_sfence();
+#endif
+#pragma omp barrier
+#pragma omp single
+            {
+                if (pass > 0) {
+                    times[op].push_back(std::chrono::duration<double>(Clock::now() - start).count());
+                }
+            }
+        };
+        for (int k = 0; k <= runs; ++k) {
+            measure(k, 0, [&](int64_t i) {
+#if defined(__AVX512F__)
+                __m512d va = _mm512_load_pd(a + i);
+                _mm512_stream_pd(c + i, va);
+#else
+                for (int64_t j = 0; j < 8; ++j) {
+                    c[i + j] = a[i + j];
+                }
+#endif
+            });
+            measure(k, 1, [&](int64_t i) {
+#if defined(__AVX512F__)
+                __m512d vc = _mm512_load_pd(c + i);
+                __m512d vs = _mm512_set1_pd(scalar);
+                _mm512_stream_pd(b + i, _mm512_mul_pd(vs, vc));
+#else
+                for (int64_t j = 0; j < 8; ++j) {
+                    b[i + j] = scalar * c[i + j];
+                }
+#endif
+            });
+            measure(k, 2, [&](int64_t i) {
+#if defined(__AVX512F__)
+                __m512d va = _mm512_load_pd(a + i);
+                __m512d vb = _mm512_load_pd(b + i);
+                _mm512_stream_pd(c + i, _mm512_add_pd(va, vb));
+#else
+                for (int64_t j = 0; j < 8; ++j) {
+                    c[i + j] = a[i + j] + b[i + j];
+                }
+#endif
+            });
+            measure(k, 3, [&](int64_t i) {
+#if defined(__AVX512F__)
+                __m512d vb = _mm512_load_pd(b + i);
+                __m512d vc = _mm512_load_pd(c + i);
+                __m512d vs = _mm512_set1_pd(scalar);
+                _mm512_stream_pd(a + i, _mm512_fmadd_pd(vs, vc, vb));
+#else
+                for (int64_t j = 0; j < 8; ++j) {
+                    a[i + j] = b[i + j] + scalar * c[i + j];
+                }
+#endif
+            });
         }
     }
-
-    const double scalar = 3.0;
-    double best_copy_s = 1e30;
-    double best_scale_s = 1e30;
-    double best_add_s = 1e30;
-    double best_triad_s = 1e30;
-
-    const int total_runs = std::max(2, iters + 1);
-    for (int k = 0; k < total_runs; ++k) {
-        auto t0 = std::chrono::steady_clock::now();
-#pragma omp parallel for schedule(static)
-        for (int64_t i = 0; i < n_elems; i += 8) {
-#if defined(__AVX512F__)
-            __m512d va = _mm512_load_pd(a + i);
-            _mm512_stream_pd(c + i, va);
-#else
-            for (int64_t j = 0; j < 8; ++j) {
-                c[i + j] = a[i + j];
-            }
-#endif
-        }
-#if defined(__AVX512F__)
-        _mm_sfence();
-#endif
-        auto t1 = std::chrono::steady_clock::now();
-        if (k > 0) {
-            best_copy_s = std::min(best_copy_s, std::chrono::duration<double>(t1 - t0).count());
-        }
-
-        t0 = std::chrono::steady_clock::now();
-#pragma omp parallel for schedule(static)
-        for (int64_t i = 0; i < n_elems; i += 8) {
-#if defined(__AVX512F__)
-            __m512d vc = _mm512_load_pd(c + i);
-            __m512d vs = _mm512_set1_pd(scalar);
-            _mm512_stream_pd(b + i, _mm512_mul_pd(vs, vc));
-#else
-            for (int64_t j = 0; j < 8; ++j) {
-                b[i + j] = scalar * c[i + j];
-            }
-#endif
-        }
-#if defined(__AVX512F__)
-        _mm_sfence();
-#endif
-        t1 = std::chrono::steady_clock::now();
-        if (k > 0) {
-            best_scale_s = std::min(best_scale_s, std::chrono::duration<double>(t1 - t0).count());
-        }
-
-        t0 = std::chrono::steady_clock::now();
-#pragma omp parallel for schedule(static)
-        for (int64_t i = 0; i < n_elems; i += 8) {
-#if defined(__AVX512F__)
-            __m512d va = _mm512_load_pd(a + i);
-            __m512d vb = _mm512_load_pd(b + i);
-            _mm512_stream_pd(c + i, _mm512_add_pd(va, vb));
-#else
-            for (int64_t j = 0; j < 8; ++j) {
-                c[i + j] = a[i + j] + b[i + j];
-            }
-#endif
-        }
-#if defined(__AVX512F__)
-        _mm_sfence();
-#endif
-        t1 = std::chrono::steady_clock::now();
-        if (k > 0) {
-            best_add_s = std::min(best_add_s, std::chrono::duration<double>(t1 - t0).count());
-        }
-
-        t0 = std::chrono::steady_clock::now();
-#pragma omp parallel for schedule(static)
-        for (int64_t i = 0; i < n_elems; i += 8) {
-#if defined(__AVX512F__)
-            __m512d vb = _mm512_load_pd(b + i);
-            __m512d vc = _mm512_load_pd(c + i);
-            __m512d vs = _mm512_set1_pd(scalar);
-            _mm512_stream_pd(a + i, _mm512_fmadd_pd(vs, vc, vb));
-#else
-            for (int64_t j = 0; j < 8; ++j) {
-                a[i + j] = b[i + j] + scalar * c[i + j];
-            }
-#endif
-        }
-#if defined(__AVX512F__)
-        _mm_sfence();
-#endif
-        t1 = std::chrono::steady_clock::now();
-        if (k > 0) {
-            best_triad_s = std::min(best_triad_s, std::chrono::duration<double>(t1 - t0).count());
-        }
-    }
-
     volatile double guard = a[0] + b[n_elems / 2] + c[n_elems - 1];
     (void)guard;
-
-#if defined(__linux__) && defined(_OPENMP)
-    if (!allowed_cpus.empty() && has_saved_mask) {
-#pragma omp parallel
-        {
-            sched_setaffinity(0, sizeof(saved_full_mask), &saved_full_mask);
-        }
-    }
-#endif
 
     std::free(raw_a);
     std::free(raw_b);
     std::free(raw_c);
 
-    const double two_arr_gb = (2.0 * static_cast<double>(bytes)) * 1.0e-9;
-    const double three_arr_gb = (3.0 * static_cast<double>(bytes)) * 1.0e-9;
-
-    return {
-        (best_copy_s > 0.0) ? (two_arr_gb / best_copy_s) : 0.0,
-        (best_scale_s > 0.0) ? (two_arr_gb / best_scale_s) : 0.0,
-        (best_add_s > 0.0) ? (three_arr_gb / best_add_s) : 0.0,
-        (best_triad_s > 0.0) ? (three_arr_gb / best_triad_s) : 0.0,
-    };
+    std::array<double, 4> rates;
+    for (int op = 0; op < 4; ++op) {
+        auto& samples = times[op];
+        std::sort(samples.begin(), samples.end());
+        const double median = (samples[(runs - 1) / 2] + samples[runs / 2]) / 2.0;
+        const double gb = (op < 2 ? 2.0 : 3.0) * static_cast<double>(bytes) * 1e-9;
+        rates[op] = median > 0.0 ? gb / median : 0.0;
+    }
+    return {rates, team_size};
 }
 
 struct alignas(64) CacheLineNode {
@@ -385,7 +332,7 @@ double bench_measure_cpu_freq_ghz(int num_threads, int64_t loop_iters) {
     return measure_cpu_freq_ghz(num_threads, loop_iters);
 }
 
-void bench_run_stream_benchmark(
+int bench_run_stream_benchmark(
     int64_t n_elems,
     int iters,
     int num_threads,
@@ -396,10 +343,9 @@ void bench_run_stream_benchmark(
     if (allowed_cpus != nullptr && num_allowed_cpus > 0) {
         cpus.assign(allowed_cpus, allowed_cpus + num_allowed_cpus);
     }
-    std::vector<double> rates = run_stream_benchmark(n_elems, iters, num_threads, cpus);
-    for (size_t i = 0; i < 4; ++i) {
-        out_rates4[i] = (i < rates.size()) ? rates[i] : 0.0;
-    }
+    const auto [rates, team_size] = run_stream_benchmark(n_elems, iters, num_threads, cpus);
+    std::copy(rates.begin(), rates.end(), out_rates4);
+    return team_size;
 }
 
 double bench_measure_pointer_chase_ns(int64_t working_set_bytes, int64_t steps) {

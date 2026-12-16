@@ -148,7 +148,7 @@ cuda = [
     { name = "nvidia-ml-py", marker = "sys_platform == 'linux'" },
     { name = "setuptools" },
     { name = "torch", version = "2.9.1+cu128", source = { registry = "https://download.pytorch.org/whl/cu128" }, marker = "sys_platform == 'linux'" },
-    { name = "torchao", version = "0.17.0+cu128", source = { registry = "https://download.pytorch.org/whl/cu128" }, marker = "sys_platform == 'linux'" },
+    { name = "torchao", version = "0.15.0+cu128", source = { registry = "https://download.pytorch.org/whl/cu128" }, marker = "sys_platform == 'linux'" },
 ]
 dev = [
     { name = "mypy" },
@@ -195,7 +195,7 @@ requires-dist = [
     { name = "torch", marker = "sys_platform == 'linux' and extra == 'cuda'", specifier = ">=2.7.0", index = "https://download.pytorch.org/whl/cu128", conflict = { package = "bench", extra = "cuda" } },
     { name = "torch", marker = "extra == 'cpu'", specifier = ">=2.7.0", index = "https://download.pytorch.org/whl/cpu", conflict = { package = "bench", extra = "cpu" } },
     { name = "torchao", marker = "platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'rocm'", specifier = ">=0.9.0", index = "https://download.pytorch.org/whl/rocm6.4", conflict = { package = "bench", extra = "rocm" } },
-    { name = "torchao", marker = "sys_platform == 'linux' and extra == 'cuda'", specifier = ">=0.9.0", index = "https://download.pytorch.org/whl/cu128", conflict = { package = "bench", extra = "cuda" } },
+    { name = "torchao", marker = "sys_platform == 'linux' and extra == 'cuda'", specifier = "==0.15.0", index = "https://download.pytorch.org/whl/cu128", conflict = { package = "bench", extra = "cuda" } },
     { name = "transformers", specifier = ">=4.51,<6.0" },
     { name = "typer", specifier = ">=0.12" },
 ]
@@ -1723,18 +1723,18 @@ wheels = [
 
 [[package]]
 name = "torchao"
-version = "0.15.0+rocm6.4"
-source = { registry = "https://download.pytorch.org/whl/rocm6.4" }
+version = "0.15.0+cu128"
+source = { registry = "https://download.pytorch.org/whl/cu128" }
 wheels = [
-    { url = "https://download.pytorch.org/whl/rocm6.4/torchao-0.15.0%2Brocm6.4-cp310-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:daad6b8b391da104a611283a6528d1a8a2e6d2b4bc9f391c00f8249001de3779", upload-time = "2025-12-18T23:11:11Z" },
+    { url = "https://download.pytorch.org/whl/cu128/torchao-0.15.0%2Bcu128-cp310-abi3-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:8aef3e1de8c55187fabd8eef432f0ad190ef6c5507de52a438b91e6a89cffe1c", upload-time = "2025-12-18T23:10:59Z" },
 ]
 
 [[package]]
 name = "torchao"
-version = "0.17.0+cu128"
-source = { registry = "https://download.pytorch.org/whl/cu128" }
+version = "0.15.0+rocm6.4"
+source = { registry = "https://download.pytorch.org/whl/rocm6.4" }
 wheels = [
-    { url = "https://download.pytorch.org/whl/cu128/torchao-0.17.0%2Bcu128-cp310-abi3-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:ceea15b9b14d1fc20029a89dddcc4dd2d9aeef9a749c8c9f8437ffb81aa443aa", upload-time = "2026-03-30T20:39:48Z" },
+    { url = "https://download.pytorch.org/whl/rocm6.4/torchao-0.15.0%2Brocm6.4-cp310-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:daad6b8b391da104a611283a6528d1a8a2e6d2b4bc9f391c00f8249001de3779", upload-time = "2025-12-18T23:11:11Z" },
 ]
 
 [[package]]

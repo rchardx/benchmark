@@ -174,7 +174,7 @@ def benchmark_callable(
 
         dev = torch.device(dev_str)
         if use_cudagraph:
-            return _bench_gpu_cudagraph(fn, cfg=cfg, dev=dev)
+            return _bench_gpu_cudagraph(fn, cfg=cfg, dev=dev, batch_repeats=batch_repeats)
         active_flusher = flusher
         if cfg.flush_llc_cache and active_flusher is None:
             active_flusher = CacheFlusher(
@@ -207,6 +207,7 @@ def _bench_gpu_cudagraph(
     *,
     cfg: StatisticalRigorConfig,
     dev: Any,
+    batch_repeats: bool,
 ) -> TimingSummary:
     """Use the same calibrated event accounting for graph and eager replays."""
     import torch
@@ -224,7 +225,9 @@ def _bench_gpu_cudagraph(
         with torch.cuda.graph(graph, stream=stream):
             fn()
 
-        return _bench_gpu_events(graph.replay, cfg=cfg, dev=dev, flusher=None, batch_repeats=True)
+        return _bench_gpu_events(
+            graph.replay, cfg=cfg, dev=dev, flusher=None, batch_repeats=batch_repeats
+        )
 
 
 def _bench_gpu_events(
@@ -238,27 +241,31 @@ def _bench_gpu_events(
     import torch
 
     with torch.cuda.device(dev):
-        # Triton's do_bench evicts cache even for hot runs. Only an explicit
-        # flusher should change cache state between samples.
-        # Warmup phase
-        torch.cuda.synchronize(dev)
-        # Time completed warmup work, not how quickly Python queues launches.
-        # Avoid enqueuing seconds of work while the GPU is still on its first batch.
-        warmup_done = 0
-        t_warm_start = time.perf_counter()
-        while True:
-            remaining = cfg.warmup_iters - warmup_done
-            count = min(8, remaining) if remaining > 0 else 8
-            for _ in range(count):
-                fn()
-            warmup_done += count
-            torch.cuda.synchronize(dev)
-            if (
-                warmup_done >= cfg.warmup_iters
-                and (time.perf_counter() - t_warm_start) * 1000 >= cfg.min_warmup_ms
-            ):
-                break
 
+        def warmup() -> int:
+            torch.cuda.synchronize(dev)
+            # Time completed warmup work, not how quickly Python queues launches.
+            # Avoid enqueuing seconds of work while the GPU is still on its first batch.
+            warmup_done = 0
+            t_warm_start = time.perf_counter()
+            while True:
+                remaining = cfg.warmup_iters - warmup_done
+                count = min(8, remaining) if remaining > 0 else 8
+                # Keep the warmup traffic and clock regime consistent with measured work.
+                for _ in range(count):
+                    if flusher is not None:
+                        flusher.flush()
+                    fn()
+                warmup_done += count
+                torch.cuda.synchronize(dev)
+                if (
+                    warmup_done >= cfg.warmup_iters
+                    and (time.perf_counter() - t_warm_start) * 1000 >= cfg.min_warmup_ms
+                ):
+                    break
+            return warmup_done
+
+        warmup_done = warmup()
         repeats = 1
         if batch_repeats:
             # Calibrate after initialization/JIT. Keep a fixed sample size across
@@ -277,31 +284,53 @@ def _bench_gpu_events(
             target_ms = min(20.0, cfg.min_measure_ms / cfg.min_measure_iters)
             repeats = math.ceil(target_ms / max(call_ms, target_ms / 256))
 
-        # Adaptive CV measurement phase with MALL/L2-safe eviction outside event timestamps
-        samples_ms: list[float] = []
-        total_ms = 0.0
-        batch_size = min(8, cfg.min_measure_iters)
-        while len(samples_ms) < cfg.max_measure_iters:
-            n_now = min(batch_size, cfg.max_measure_iters - len(samples_ms))
-            events: list[tuple[Any, Any]] = [
-                (torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True))
-                for _ in range(n_now)
-            ]
-            for start_ev, end_ev in events:
-                if flusher is not None:
-                    flusher.flush()
-                start_ev.record()
-                for _ in range(repeats):
-                    fn()
-                end_ev.record()
-            torch.cuda.synchronize(dev)
-            for start_ev, end_ev in events:
-                dt = float(start_ev.elapsed_time(end_ev))
-                samples_ms.append(dt / repeats)
-                total_ms += dt
-            if _should_stop_early(samples_ms, cfg, total_ms):
-                break
-        summary = TimingSummary.from_samples_ms(samples_ms, warmup_iters=warmup_done)
+        # Reuse completed event pairs so event allocation stays out of the launch loop.
+        events: list[tuple[Any, Any]] = []
+
+        def measure() -> list[float]:
+            # Adaptive CV measurement phase with MALL/L2-safe eviction outside event timestamps
+            samples_ms: list[float] = []
+            total_ms = 0.0
+            batch_size = min(8, cfg.min_measure_iters)
+            # Short cold kernels cannot share an eviction. Extend only the duration
+            # budget, retaining one raw latency and one eviction per event pair.
+            limit = cfg.max_measure_iters
+            if flusher is not None and cfg.max_cold_gpu_iters is not None:
+                limit = max(limit, cfg.max_cold_gpu_iters)
+            while len(samples_ms) < limit:
+                if len(samples_ms) >= cfg.max_measure_iters:
+                    # Keep synchronization overhead bounded on microsecond kernels.
+                    batch_size = 128
+                n_now = min(batch_size, limit - len(samples_ms))
+                while len(events) < n_now:
+                    events.append(
+                        (torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True))
+                    )
+                batch = events[:n_now]
+                for start_ev, end_ev in batch:
+                    if flusher is not None:
+                        flusher.flush()
+                    start_ev.record()
+                    for _ in range(repeats):
+                        fn()
+                    end_ev.record()
+                torch.cuda.synchronize(dev)
+                for start_ev, end_ev in batch:
+                    dt = float(start_ev.elapsed_time(end_ev))
+                    samples_ms.append(dt / repeats)
+                    total_ms += dt
+                if _should_stop_early(samples_ms, cfg, total_ms):
+                    break
+            return samples_ms
+
+        samples = measure()
+        summary = TimingSummary.from_samples_ms(samples, warmup_iters=warmup_done)
+        if flusher is not None and cfg.repeat_noisy_cold_gpu and summary.cv_pct > cfg.target_cv_pct:
+            warmup_done += warmup()
+            second = measure()
+            medians = (summary.p50_ms, float(np.median(second)))
+            summary = TimingSummary.from_samples_ms(samples + second, warmup_iters=warmup_done)
+            return summary.model_copy(update={"cold_trial_p50_ms": medians})
         return summary.model_copy(update={"repeats_per_sample": repeats})
 
 

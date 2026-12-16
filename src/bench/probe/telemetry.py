@@ -13,6 +13,14 @@ import psutil
 from bench.core.models import BackendName, TelemetrySample
 
 
+def nvml_handle(pynvml: Any, device_index: int) -> Any:
+    """Resolve a runtime ordinal even when CUDA_VISIBLE_DEVICES reorders the GPUs."""
+    import torch
+
+    identifier = torch.cuda.get_device_properties(device_index).uuid
+    return pynvml.nvmlDeviceGetHandleByUUID(f"GPU-{identifier}")
+
+
 def _call_optional(
     err_types: tuple[type[BaseException], ...],
     fn: Callable[..., Any],
@@ -90,6 +98,18 @@ class TelemetrySampler:
     ) -> None:
         self.stop()
 
+    def window_clocks(self, device_index: int, start: float, end: float) -> list[float]:
+        """Return device clock readings with tick starts in a monotonic time window."""
+        clocks = []
+        with self._lock:
+            for sample in reversed(self._samples):
+                tick = self._t0 + sample.timestamp_s
+                if tick < start:
+                    break
+                if tick <= end and sample.device_index == device_index and sample.sm_clock_mhz:
+                    clocks.append(sample.sm_clock_mhz)
+        return clocks
+
     def mean_power_watts(
         self,
         *,
@@ -142,8 +162,9 @@ class TelemetrySampler:
                 if isinstance(nvml_exc, type) and issubclass(nvml_exc, BaseException):
                     nvml_errs = (nvml_exc, *nvml_errs)
                 pynvml.nvmlInit()
-                count = int(pynvml.nvmlDeviceGetCount())
-                nvml_handles = [pynvml.nvmlDeviceGetHandleByIndex(i) for i in range(count)]
+                import torch
+
+                nvml_handles = [nvml_handle(pynvml, i) for i in range(torch.cuda.device_count())]
                 pynvml_mod = pynvml
             except nvml_errs:
                 nvml_handles = []

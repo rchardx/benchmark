@@ -5,7 +5,7 @@ from __future__ import annotations
 import gc
 import math
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from typing import Any
@@ -42,6 +42,12 @@ from bench.core.models import (
 )
 from bench.core.timer import CacheFlusher, RotatingBufferPool, benchmark_callable
 from bench.microbench.network.suite import run_local_ranks
+
+
+def make_adamw(cfg: BenchmarkConfig, parameters: Iterable[torch.Tensor]) -> torch.optim.AdamW:
+    """Use the same optimizer implementation for isolated and end-to-end updates."""
+    impl = cfg.workload.adamw_impl
+    return torch.optim.AdamW(parameters, lr=1e-4, fused=impl == "fused", foreach=impl == "foreach")
 
 
 def prepare_liger_ops() -> None:
@@ -919,8 +925,7 @@ def _benchmark_non_matmul_ops(
     opt_dt = torch_dt
     opt_param = torch.nn.Parameter(torch.randn((max_opt_params,), device=device, dtype=opt_dt))
     opt_param.grad = torch.randn((max_opt_params,), device=device, dtype=opt_dt)
-    use_fused_adam = device.type == "cuda"
-    adamw = torch.optim.AdamW([opt_param], lr=1e-4, fused=use_fused_adam)
+    adamw = make_adamw(cfg, [opt_param])
     # Materialize state tensors outside timed region
     adamw.step()
 
@@ -945,9 +950,7 @@ def _benchmark_non_matmul_ops(
             timing=opt_timing,
             mamf_tflops=mamf_tf,
             emp_bw_gbps=emp_bw,
-            backend_kernel="torch.optim.AdamW(fused=True)"
-            if use_fused_adam
-            else "torch.optim.AdamW",
+            backend_kernel=f"torch.optim.AdamW({cfg.workload.adamw_impl})",
         )
     )
     del opt_param, adamw
@@ -1222,6 +1225,14 @@ def run_l2_opbench(
     stats = cfg.workload.stats
     failed = [r for r in ops if not r.timing.meets_requirements(stats)]
     if failed:
+        spreads = [s for r in failed if (s := r.timing.cold_p50_spread_pct) is not None]
+        repeat_detail = ""
+        if spreads:
+            close = sum(s <= stats.target_cv_pct for s in spreads)
+            repeat_detail = (
+                f"{close}/{len(spreads)} repeated operators had p50 spread "
+                f"within {stats.target_cv_pct:g}%. "
+            )
         short = sum(r.timing.measured_ms < stats.min_measure_ms for r in failed)
         noisy = sum(r.timing.cv_pct > stats.target_cv_pct for r in failed)
         anomalies.append(
@@ -1232,10 +1243,10 @@ def run_l2_opbench(
                 detail=(
                     f"{len(failed)}/{len(ops)} operators missed sampling requirements; "
                     f"{short} below {stats.min_measure_ms:g} ms, {noisy} above {stats.target_cv_pct:g}% CV. "
-                    "Operator-based predictions are estimates."
+                    f"{repeat_detail}Operator-based predictions are estimates."
                 ),
                 remediation=(
-                    "Increase max_measure_iters for short runs. For high CV compare p50, p99 "
+                    "Raise max_cold_gpu_iters for short cold GPU trials. For high CV compare p50, p99 "
                     "and max across independent runs; a longer trial need not reduce variability."
                 ),
             )

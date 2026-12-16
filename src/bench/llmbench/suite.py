@@ -24,7 +24,7 @@ def _timing_findings(result: L4LLMResult, stats: StatisticalRigorConfig) -> list
         worst = max(failed, key=lambda r: r.timing.cv_pct)
         timing = worst.timing
         label = (
-            worst.regime_key
+            f"{worst.regime_key} world={worst.world_size}"
             if isinstance(worst, TrainRow)
             else f"{worst.dtype} B={worst.batch_size} S={worst.seq_or_context_len}"
         )

@@ -95,6 +95,7 @@ def test_linear_packs_both_operands_without_padding_decode(monkeypatch: pytest.M
     reason="NVFP4 GEMM requires Blackwell CUDA",
 )
 @pytest.mark.parametrize(("m", "k"), [(1, 96), (128, 128), (133, 96)])
+@pytest.mark.usefixtures("gpu_toolchain")
 def test_blackwell_packing_and_graph_replay(m: int, k: int) -> None:
     gen = torch.Generator().manual_seed(1234)
     data = torch.randn(m, k, dtype=torch.bfloat16, generator=gen)

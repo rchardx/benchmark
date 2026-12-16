@@ -158,6 +158,7 @@ def _training_label(row: TrainRow) -> str:
         name
         for name, enabled in (
             ("compiled", row.compiled),
+            ("compiled FP8 linear", row.fp8_linear_compiled),
             ("checkpointed", row.checkpointed),
             ("liger", row.liger_enabled),
             ("adaptive", row.adaptive),
@@ -179,6 +180,8 @@ def _compare_l4(rows: list[MetricDiffRow], a: L4LLMResult, b: L4LLMResult) -> No
             r.parallel_mode,
             r.world_size,
             r.compiled,
+            r.fp8_linear_compiled,
+            r.adamw_impl,
             r.checkpointed,
             r.liger_enabled,
             r.adaptive,

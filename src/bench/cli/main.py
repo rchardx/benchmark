@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-import shutil
+import subprocess
 import sys
 from pathlib import Path
 from typing import Annotated, Any, Literal
@@ -35,7 +35,7 @@ from bench.reporting import (
     render_probe_summary,
     render_run_dashboard,
 )
-from bench.runners.plugins import module_available
+from bench.runners.plugins import find_external_binary, module_available, prepare_triton
 
 app = typer.Typer(
     name="bench",
@@ -171,16 +171,24 @@ def doctor_cmd(
         for pkg in ("triton", "liger_kernel", "torchao", "cuda.core", "pynvml", "amdsmi")
     }
     external_bins = {
-        tool: shutil.which(tool)
+        tool: find_external_binary(tool)
         for tool in ("g++", "nvcc", "hipcc", "fio", "ib_write_bw", "all_reduce_perf", "numactl")
     }
 
-    ready = (
+    jit_error = None
+    if torch_info["cuda_available"]:
+        try:
+            external_bins["ptxas"] = prepare_triton()
+        except (ImportError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
+            jit_error = str(exc)
+
+    ready = jit_error is None and (
         bool(torch_info["installed"]) and bool(suites) and model_spec.total_params == 1_720_574_976
     )
     code = int(ExitCode.HEALTHY if ready else ExitCode.PREFLIGHT_BLOCKED)
     report = {
         "ready": ready,
+        "jit_error": jit_error,
         "exit_code": code,
         "python": sys.version.split()[0],
         "offline_env": offline_vars,
@@ -196,6 +204,8 @@ def doctor_cmd(
     else:
         console = Console()
         console.print(f"[bold]bench doctor[/bold] · ready={ready} · Python {report['python']}")
+        if jit_error:
+            console.print(jit_error, markup=False)
         console.print(f"  PyTorch          : {torch_info}")
         console.print(f"  Optional Modules : {optional_pkgs}")
         console.print(f"  External Tools   : { {k: bool(v) for k, v in external_bins.items()} }")
@@ -266,13 +276,28 @@ def run_cmd(
             run_name=run_name,
         )
         ref_card = load_reference_card(cfg.reference_card) if cfg.reference_card else None
-    except (OSError, TypeError, ValueError, yaml.YAMLError) as exc:
+        l1 = cfg.stages.l1_micro
+        if (
+            (l1.enabled and (l1.run_gpu or l1.stability.enabled))
+            or cfg.stages.l2_opbench.enabled
+            or cfg.stages.l4_llm.enabled
+        ):
+            prepare_triton()
+    except (
+        ImportError,
+        OSError,
+        RuntimeError,
+        subprocess.SubprocessError,
+        TypeError,
+        ValueError,
+        yaml.YAMLError,
+    ) as exc:
         if json_mode:
             typer.echo(
                 json.dumps({"error": str(exc), "exit_code": int(ExitCode.PREFLIGHT_BLOCKED)})
             )
         else:
-            err_console.print(f"[bold red]Configuration error:[/bold red] {exc}")
+            err_console.print(f"[bold red]Preflight error:[/bold red] {exc}")
         raise typer.Exit(int(ExitCode.PREFLIGHT_BLOCKED)) from exc
 
     try:

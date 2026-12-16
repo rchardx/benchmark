@@ -19,28 +19,59 @@ Instead of relying on vendor whitepaper FLOPS or black-box end-to-end scripts, `
 - STREAM Triad computes `a[i] = b[i] + 3 × c[i]`. The two reads and one
   write count as 24 bytes per CPU FP64 element or 12 per GPU FP32 element.
   GB/s measures logical traffic divided by time, not physical DRAM counters.
-  The CPU reports the fastest post-warmup pass; the GPU uses median time.
-- L1 fixes N = K = 8,192 for every GPU and precision. Only M (token rows)
-  grows: 2,048 → 4,096 → 8,192 → 12,288 → 16,384. The first measurement,
-  Triad bandwidth and launch latency give an initial target M, updated with
-  the best observed rate. A plateau requires reaching that target and three
-  consecutive points within 3% of the best, with adequate duration and low
-  variation. Memory and time limits stop the sweep without changing N or K.
-  L2 uses the actual Qwen3-1.7B operator dimensions instead.
-  See `l1.gpu.mamf_sweeps` in `results.json`. A larger logical footprint alone
-  does not prove TLB misses, cache eviction or clock throttling.
-- Standard and burn-in retain the preset points and use L1 to guide up to three
-  extra single-GPU batches per precision and phase. Training holds gradient
-  accumulation at one. Context, precision and execution path must match for
-  a plateau. Growth stops on memory, time, trial or shape limits, execution-path
-  changes or a throughput drop. DP uses only fixed, comparable baseline steps.
-  Toggle via `-o stages.l4_llm.adaptive_batch=true` (off by default for quick).
+  Both use post-warmup median times. On Linux, native STREAM requests one
+  OpenMP worker per available physical core and pins the same team for
+  first touch and all four operations. `l1.cpu.stream_threads` records the
+  actual team size, which OpenMP may limit.
+  Each array targets 1.5 times the aggregate L3 size within RAM limits.
+  On Xeon, L0 counts populated 64-bit channels from Intel EDAC and reads
+  configured memory rates from udev. Symmetric sockets with only partial
+  rate data carry an estimated peak. Missing or conflicting rates leave
+  the peak unavailable.
+- L1 varies token rows M from 2,048 to 16,384 at fixed N = K = 8,192.
+  The best observed rate, Triad bandwidth and launch latency determine
+  a target M. A plateau requires reaching that target and three consecutive
+  points within 3% of the best, with adequate duration and low variation.
+  Square and model projection controls vary N and K within the same
+  memory and time limits. Only the fixed series establishes a plateau.
+  MAMF uses the highest median throughput across all tested shapes.
+  The fastest sample is shown separately and can average several calls.
+  With at least two clock readings during a trial (including warmup),
+  the report estimates throughput from median MHz, reported SM/CU count
+  and architecture FLOPs per cycle. This estimate leaves the L0 specification
+  and measured MAMF unchanged. See `l1.gpu.mamf_sweeps` in `results.json`.
+- Quick, standard and burn-in retain all fixed points before growing the
+  single-GPU batch. Training and prefill allow three extra trials per
+  precision, decode allows four. Quick doubles the batch when budgets
+  permit. Training holds gradient accumulation at one. Context, precision
+  and execution path must match for a plateau. Growth stops on memory,
+  time, trial or shape limits, execution changes or a throughput drop.
+  Use `-o stages.l4_llm.adaptive_batch=false` for fixed points only or
+  `-o stages.l4_llm.adaptive_extra_trials=6` to allow six extra trials
+  per precision and phase within the same safety limits.
+- Distributed training uses fixed points on all visible GPUs by default.
+  With `-o stages.l4_llm.sweep_dp_sizes=true` it also measures powers of
+  two from two GPUs up to the visible count. The first ranks participate
+  at each size. All sizes share one set of single-GPU baselines per
+  precision, even when only distributed modes are requested.
+  L3 communication estimates require matching rank counts.
 - Hot GPU samples can contain multiple kernel calls. Latencies are per call;
   timed work in milliseconds is `mean_ms × iters × repeats_per_sample`. L2 operators
   can challenge, but never silently replace, the L1 reference. CV is the
   sample standard deviation divided by the mean. Check the sample count,
   duration and CV together: exhausting a trial limit is not convergence.
-  Cold-cache samples use one operation per eviction, even for short kernels.
+  Cold GPU trials evict the cache before every warmup and measured operation.
+  Trials that reach `max_measure_iters` before `min_measure_ms` may
+  continue up to `workload.stats.max_cold_gpu_iters` when set. Each extra
+  operation has its own event pair. Eviction time is excluded, and the
+  reported CV still uses the individual latencies. Quick enables
+  `workload.stats.repeat_noisy_cold_gpu` to repeat a cold GPU trial once
+  when CV exceeds the target. Both trials have the same per-trial budget
+  and warmup. Statistics pool every latency. The reported p50 spread is the
+  absolute difference between trial medians divided by their midpoint.
+- GPU runs warn about possible host contention when median CPU usage
+  reaches 80% over at least ten telemetry ticks during L2 or L4.
+  CPU usage includes the benchmark itself.
 - L1 uses NCCL/RCCL test binaries when they cover all four collectives at
   every requested size that fits the memory budget. Otherwise PyTorch runs
   the full sweep. External tools supply `tool_time_us` (`tool_time_ms` in
@@ -61,6 +92,20 @@ Instead of relying on vendor whitepaper FLOPS or black-box end-to-end scripts, `
   process 8,192 tokens per GPU per update. If no training preset fits, only
   a B=1, S=256, GA=1 smoke test is considered, subject to a physical memory
   check. A smoke test is not evidence of peak training throughput.
+- L2 and L4 share `workload.adamw_impl`. The default `single` uses
+  PyTorch's single-tensor AdamW. Select `foreach` or `fused` for comparison.
+  In L4, `phases` contains rank-zero medians for forward (including gradient
+  reset), backward and AdamW. Micro-batches are summed per step. The
+  distributed step timer uses the slowest rank in each iteration.
+  Independent phase medians can differ from total step latency.
+- FP8 training uses TorchAO with dynamic activation and weight scaling.
+  Single-device and DDP runs compile the FP8 linear projections with a
+  shared token dimension. Set `-o workload.compile_fp8_linear=false` for
+  eager projections. Full-model compilation takes precedence on one device.
+  FSDP2 uses eager projections and needs an eager baseline for weak scaling.
+- GPU prefill and decode use CUDA Graph replay by default. Timings exclude
+  graph construction. Prefill includes the first token selection. Set
+  `-o stages.l4_llm.use_cuda_graphs=false` to time eager execution.
 - Low-precision inference packs decoder projections, not embeddings, the
   output head or the KV cache. NVFP4 uses signed E2M1 pairs and one E4M3
   scale per 16 values, without tensor-wide calibration. L4 includes activation
@@ -113,12 +158,12 @@ Follow these 4 phases sequentially without asking for human confirmation:
      uv pip install --no-build-isolation -e . amdsmi ninja setuptools && uv pip install --no-deps "liger-kernel>=0.5.9"
      ```
 
-   - Else on bare-metal, VM, or WSL2 (install `uv` if missing, pin Python 3.12):
+   - Else on bare-metal, VM, or WSL2 (install `uv` if missing, use Python 3.12):
 
      ```bash
-     uv python pin 3.12
+     uv python install 3.12
      # NVIDIA GPU detected (nvidia-smi):
-     uv sync --extra cuda
+     uv sync --managed-python --extra cuda
      # AMD ROCm GPU detected (amd-smi or /dev/kfd):
      uv sync --extra rocm && uv pip install --no-deps "liger-kernel>=0.5.9"
      # CPU-only host:
@@ -127,7 +172,15 @@ Follow these 4 phases sequentially without asking for human confirmation:
 
 2. **Non-Destructive Preflight and Mountpoint Discovery**:
 
+   GPU runs require a C compiler and Python development headers for Triton.
+   The managed Python distribution includes the headers. On NVIDIA systems,
+   `bench doctor` and `bench run` check assembler support for all visible GPUs.
+   If Triton's bundled `ptxas` lacks a target, they look for a compatible
+   toolkit assembler on `PATH` or in the CUDA installation. An explicit
+   `TRITON_PTXAS_PATH` takes precedence.
+
    ```bash
+   uv run bench doctor --json
    uv run bench probe --fs-mounts auto --json
    ```
 
@@ -140,7 +193,7 @@ Follow these 4 phases sequentially without asking for human confirmation:
      uv run bench run --suite standard --fs-mounts auto --yes --json
      ```
 
-   - Use `--suite quick` (~60–90 s) for a rapid end-to-end check, `--suite micro-only` for `L0 + L1` hardware ceilings only, or `--suite burn-in` (~45–60 min) when a 30-min sustained thermal burn-in is requested.
+   - Use `--suite quick` for an end-to-end check, `--suite micro-only` for `L0 + L1` hardware ceilings only, or `--suite burn-in` (~45–60 min) when a 30-min sustained thermal burn-in is requested.
    - **Exit Codes**: `0` = Healthy; `2` = Completed with hardware/filesystem/env warnings (results are valid and saved—inspect `anomalies[]`); `3` = Preflight/dependency block; `4` = Runtime failure (scratch still cleaned).
 
 4. **Verify Zero Leftover State and Summarize**:
@@ -158,7 +211,7 @@ Follow these 4 phases sequentially without asking for human confirmation:
 # 1. Inspect hardware, topology, mounts, and confounding OS/BIOS/NCCL settings
 uv run bench probe --fs-mounts auto
 
-# 2. Fast ~60-90s end-to-end L0->L4 verification (safe on 8-16 GB workstations and 288 GB servers)
+# 2. Verify L0 through L4. Multi-GPU runs and cold-cache sampling can take several minutes.
 uv run bench run --suite quick --yes
 
 # 3. Standard node acceptance with custom mountpoints and dot-notation overrides

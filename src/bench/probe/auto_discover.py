@@ -6,6 +6,8 @@ import os
 import platform
 import re
 import shutil
+import stat
+import subprocess
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
@@ -30,6 +32,7 @@ from bench.probe.isa_table import (
     derive_gpu_theoretical_specs,
     get_supported_dtypes_for_hardware,
 )
+from bench.probe.telemetry import nvml_handle
 
 _RAM_FSTYPES = {"tmpfs", "ramfs", "rootfs"}
 _NETWORK_FSTYPES = {
@@ -160,6 +163,73 @@ def _count_sockets_and_numa() -> tuple[int, int]:
     return sockets, numa_nodes
 
 
+def _xeon_memory_layout(
+    properties: str, labels: list[str], sockets: int
+) -> tuple[int, int, bool] | None:
+    """Join Intel EDAC channel population with configured DMI rates, counting each channel once."""
+    population: dict[str, set[tuple[str, str, str]]] = {}
+    for label in labels:
+        slot = re.fullmatch(r"CPU_SrcID#(\d+)_MC#(\d+)_Chan#(\d+)_DIMM#(\d+)", label)
+        if not slot:
+            return None
+        cpu, mc, ch, dimm = slot.groups()
+        population.setdefault(cpu, set()).add((mc, ch, dimm))
+    if len(population) != sockets or not population:
+        return None
+    layout = next(iter(population.values()))
+    if any(slots != layout for slots in population.values()):
+        return None
+    channels = len({(mc, ch) for mc, ch, _ in layout}) * sockets
+    # udev can truncate long property lists. Require at least one full socket
+    # of homogeneous 64-bit DIMMs and mark any inferred rates explicitly.
+    devices: dict[str, dict[str, str]] = {}
+    for line in properties.splitlines():
+        match = re.fullmatch(
+            r"MEMORY_DEVICE_(\d+)_(SIZE|DATA_WIDTH|CONFIGURED_SPEED_MTS|BANK_LOCATOR)=(.*)", line
+        )
+        if match:
+            idx, field, value = match.groups()
+            devices.setdefault(idx, {})[field] = value
+    rates = []
+    banks: dict[str, set[str]] = {}
+    for fields in devices.values():
+        if fields.get("SIZE") == "0" or "CONFIGURED_SPEED_MTS" not in fields:
+            continue
+        rate = fields["CONFIGURED_SPEED_MTS"]
+        if fields.get("DATA_WIDTH") != "64" or not re.fullmatch(r"[1-9]\d{2,4}", rate):
+            return None
+        rates.append(int(rate))
+        socket, _, bank = fields.get("BANK_LOCATOR", "").partition("_")
+        if re.fullmatch(r"P\d+", socket) and bank:
+            banks.setdefault(socket, set()).add(bank)
+    if not len(layout) <= len(rates) <= len(labels) or len(set(rates)) != 1:
+        return None
+    partial = len(rates) != len(labels)
+    if partial and not any(len(slots) == len(layout) for slots in banks.values()):
+        return None
+    return channels, rates[0], partial
+
+
+def _xeon_memory(sockets: int) -> tuple[int, int, bool] | None:
+    try:
+        labels = [
+            p.read_text().strip()
+            for p in Path("/sys/devices/system/edac/mc").glob("mc*/dimm*/dimm_label")
+        ]
+        if not labels:
+            return None
+        props = subprocess.check_output(
+            ["udevadm", "info", "--query=property", "/sys/devices/virtual/dmi/id"],
+            text=True,
+            errors="replace",
+            timeout=3,
+            stderr=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return _xeon_memory_layout(props, labels, sockets)
+
+
 def discover_cpu() -> CpuSpec:
     """Discover host CPU topology, cache hierarchy, frequencies, ISA flags, and derived ceilings."""
     info = cpuinfo.get_cpu_info()
@@ -215,7 +285,14 @@ def discover_cpu() -> CpuSpec:
         isa_flags=flags,
     )
 
+    memory = _xeon_memory(sockets) if "xeon" in brand.lower() else None
+    if memory:
+        mem_bw_gbps = memory[0] * memory[1] * 8 / 1000
+
     return CpuSpec(
+        memory_channels=memory[0] if memory else None,
+        memory_rate_mts=memory[1] if memory else None,
+        memory_rate_extrapolated=bool(memory and memory[2]),
         vendor=vendor,
         brand=brand,
         arch=arch,
@@ -350,11 +427,7 @@ def _discover_cuda_gpus(cuda: Any, count: int) -> tuple[list[GpuSpec], str | Non
     for idx in range(count):
         props = cuda.get_device_properties(idx)
         # Runtime ordinals can be reordered independently of NVML.
-        handle = (
-            _nvml_try(pynvml.nvmlDeviceGetHandleByUUID, f"GPU-{props.uuid}")
-            if pynvml is not None
-            else None
-        )
+        handle = _nvml_try(nvml_handle, pynvml, idx) if pynvml is not None else None
         name = props.name
         arch_code = f"sm_{props.major}{props.minor}"
         comp_cap = f"{props.major}.{props.minor}"
@@ -615,13 +688,11 @@ def discover_mounts(
             priority_paths.append(mp_path)
 
         for cand in priority_paths:
-            if not cand.is_dir():
-                continue
             try:
                 st = cand.stat()
             except OSError:
                 continue
-            if st.st_dev in seen_devs:
+            if not stat.S_ISDIR(st.st_mode) or st.st_dev in seen_devs:
                 continue
             if not os.access(cand, os.W_OK | os.X_OK):
                 continue

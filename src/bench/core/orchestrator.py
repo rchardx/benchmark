@@ -19,6 +19,8 @@ from bench.core.models import (
     ExitCode,
     RunManifest,
     RunStatus,
+    TelemetrySample,
+    stage_cpu_usage,
 )
 from bench.core.scratch import ScratchManager
 from bench.probe import TelemetrySampler, probe_and_resolve
@@ -40,6 +42,23 @@ def _dedupe_anomalies(items: Sequence[Anomaly]) -> list[Anomaly]:
             seen.add(key)
             out.append(a)
     return out
+
+
+def _host_load_findings(samples: list[TelemetrySample]) -> list[Anomaly]:
+    return [
+        Anomaly(
+            code="HIGH_HOST_CPU_USAGE",
+            severity="warning",
+            target=stage,
+            detail=(
+                f"Median host CPU usage was {pct:.1f}% over {ticks} ticks during {stage}. "
+                "CPU contention may affect GPU dispatch and synchronization."
+            ),
+            remediation="Repeat on an idle host before attributing a slowdown to the GPU.",
+        )
+        for stage, (ticks, pct) in stage_cpu_usage(samples).items()
+        if stage in {"L2_opbench", "L4_llmbench"} and ticks >= 10 and pct >= 80
+    ]
 
 
 def execute_benchmark_run(
@@ -139,6 +158,9 @@ def execute_benchmark_run(
             )
         )
 
+    samples = sampler.samples
+    if l0.gpus:
+        anomalies.extend(_host_load_findings(samples))
     deduped_anomalies = _dedupe_anomalies(anomalies)
     has_warn_or_crit = any(a.severity in {"warning", "critical"} for a in deduped_anomalies)
     exit_code = int(ExitCode.COMPLETED_WITH_WARNINGS if has_warn_or_crit else ExitCode.HEALTHY)
@@ -161,7 +183,7 @@ def execute_benchmark_run(
         l2=l2,
         l3=l3,
         l4=l4,
-        telemetry=sampler.samples,
+        telemetry=samples,
         anomalies=deduped_anomalies,
         digest=AgentDigest(
             run_id=run_id,

@@ -5,6 +5,7 @@ stats_overrides:
   min_warmup_ms: 150.0
   min_measure_iters: 30
   max_measure_iters: 300
+  max_cold_gpu_iters: 65536
   min_measure_ms: 350.0
   target_cv_pct: 1.0
   min_cold_cache_buffer_mb: 1024

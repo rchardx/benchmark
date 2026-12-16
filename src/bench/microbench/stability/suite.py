@@ -12,6 +12,7 @@ import torch
 from bench.config.schemas import BenchmarkConfig
 from bench.core.models import Anomaly, L0ProbeResult, StabilityResult
 from bench.kernels.triton_ops import run_triton_power_virus_step, run_triton_sm_clock_probe
+from bench.probe.telemetry import nvml_handle
 
 _STAB_ERRS = (ImportError, AttributeError, RuntimeError, ValueError, TypeError, OSError)
 
@@ -35,7 +36,7 @@ class _DeviceStabilitySensor:
                 self._nvml_err = getattr(pynvml, "NVMLError", RuntimeError)
                 pynvml.nvmlInit()
                 self._pynvml = pynvml
-                self._nvml_h = pynvml.nvmlDeviceGetHandleByIndex(device_index)
+                self._nvml_h = nvml_handle(pynvml, device_index)
             except (*_STAB_ERRS, self._nvml_err):
                 self._nvml_h = None
         else:

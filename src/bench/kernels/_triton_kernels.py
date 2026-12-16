@@ -186,7 +186,8 @@ def _power_virus_kernel(
     b_tile = tl.load(b_tile_ptrs)
 
     acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
-    for _ in range(DOT_REPEATS):
+    # Unroll the fixed recurrence to avoid a loop-carried MMA barrier on Blackwell.
+    for _ in tl.static_range(DOT_REPEATS):
         acc = tl.dot(a_tile, b_tile, acc)
 
     # Stream through large HBM array simultaneously and fold deterministic dot checksum in.

@@ -331,15 +331,20 @@ def derive_gpu_theoretical_specs(
             return mem_bw, scaled_tflops
 
     mem_bw_gbps = _compute_pin_bw_gbps(mem_bus_width_bits, max_mem_clock_mhz)
-    arch_key = _normalize_arch_key(arch_code, vendor)
-    ops_table = _ARCH_DENSE_FLOPS_PER_CLK_PER_UNIT.get(arch_key)
-    tflops: dict[str, float] = {}
-    if ops_table and sm_or_cu_count > 0 and max_sm_clock_mhz and max_sm_clock_mhz > 0:
-        clk_ghz = max_sm_clock_mhz / 1000.0
-        for dtype, flops_per_clk in ops_table.items():
-            # sm_count * flops_per_clk * (GHz * 1e9) / 1e12 = sm_count * flops_per_clk * GHz / 1e3
-            tflops[dtype] = round(sm_or_cu_count * flops_per_clk * clk_ghz / 1000.0, 2)
+    tflops = dense_tflops_at_clock(vendor, arch_code, sm_or_cu_count, max_sm_clock_mhz)
     return (round(mem_bw_gbps, 1) if mem_bw_gbps is not None else None), tflops
+
+
+def dense_tflops_at_clock(
+    vendor: str, arch_code: str, sm_or_cu_count: int, clock_mhz: float | None
+) -> dict[str, float]:
+    """Architecture throughput estimate independent of the SKU datasheet rating."""
+    if not clock_mhz or clock_mhz <= 0 or sm_or_cu_count <= 0:
+        return {}
+    ops = _ARCH_DENSE_FLOPS_PER_CLK_PER_UNIT.get(_normalize_arch_key(arch_code, vendor), {})
+    return {
+        dtype: round(sm_or_cu_count * flops * clock_mhz / 1e6, 2) for dtype, flops in ops.items()
+    }
 
 
 def _compute_pin_bw_gbps(

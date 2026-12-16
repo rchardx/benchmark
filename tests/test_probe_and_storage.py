@@ -32,7 +32,41 @@ from bench.runners import (
     parse_fio_json,
     parse_nccl_tests_stdout,
     parse_perftest_stdout,
+    plugins,
 )
+
+
+@patch.dict(os.environ)
+def test_triton_assembler_must_cover_all_visible_architectures(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    def assembler(name: str, unsupported: str) -> Path:
+        path = tmp_path / name / "ptxas"
+        path.parent.mkdir()
+        path.write_text(f'#!/bin/sh\ntest "$1" != "--gpu-name={unsupported}"\n')
+        path.chmod(0o755)
+        return path
+
+    bundled = assembler("bundled", "sm_103a")
+    legacy = assembler("legacy", "sm_103a")
+    modern = assembler("modern", "sm_70")
+    toolkit = assembler("toolkit", "sm_50")
+    os.environ["PATH"] = os.pathsep.join(map(str, (legacy.parent, modern.parent)))
+    monkeypatch.setattr(plugins, "_EXTRA_SEARCH_DIRS", (str(toolkit.parent),))
+    env = "TRITON_PTXAS_PATH"
+    os.environ.pop(env, None)
+
+    assert plugins._select_ptxas(str(bundled), {"sm_90a"}) == str(bundled)
+    assert env not in os.environ
+    assert plugins._select_ptxas(str(bundled), {"sm_103a"}) == str(modern)
+    assert os.environ[env] == str(modern)
+
+    # An explicit assembler must cover the entire fleet. Automatic selection can continue.
+    targets = {"sm_70", "sm_103a"}
+    with pytest.raises(RuntimeError, match="sm_70"):
+        plugins._select_ptxas(str(bundled), targets)
+    del os.environ[env]
+    assert plugins._select_ptxas(str(bundled), targets) == str(toolkit)
 
 
 def test_live_l0_probe_and_telemetry_on_host() -> None:
@@ -59,14 +93,63 @@ def test_live_l0_probe_and_telemetry_on_host() -> None:
         assert g0.derived_mem_bw_spec_gbps is not None and g0.derived_mem_bw_spec_gbps > 100.0
         assert g0.derived_dense_tflops_spec.get("bf16", 0.0) > 10.0
 
+    start = time.monotonic()
     with TelemetrySampler(sampling_hz=25, backend=l0.backend) as sampler:
         sampler.set_stage("l1_gpu")
         time.sleep(0.16)
     samples = sampler.samples
+    clocks = sampler.window_clocks(0, start, time.monotonic())
+    assert sorted(clocks) == sorted(
+        s.sm_clock_mhz for s in samples if s.device_index == 0 and s.sm_clock_mhz
+    )
+    assert not sampler.window_clocks(0, start - 1, start - 0.1)
     assert len(samples) >= 2
     assert any(s.stage == "l1_gpu" for s in samples)
     if torch.cuda.is_available():
         assert any(s.device_index == 0 for s in samples)
+
+
+@pytest.mark.parametrize(
+    ("sockets", "channels", "dimms", "reported", "estimated"),
+    [
+        (1, 4, 1, 4, False),
+        (2, 8, 1, 16, False),
+        (2, 8, 2, 32, False),
+        (2, 8, 2, 16, True),
+        (2, 8, 2, 15, None),
+    ],
+)
+def test_xeon_bandwidth_depends_on_channels_and_configured_rates(
+    sockets: int, channels: int, dimms: int, reported: int, estimated: bool | None
+) -> None:
+    from bench.probe.auto_discover import _xeon_memory_layout
+
+    slots = [(s, ch, d) for s in range(sockets) for ch in range(channels) for d in range(dimms)]
+    labels = [f"CPU_SrcID#{s}_MC#{ch}_Chan#0_DIMM#{d}" for s, ch, d in slots]
+    properties = "\n".join(
+        f"MEMORY_DEVICE_{index}_{field}"
+        for index, (socket, ch, dimm) in enumerate(slots[:reported])
+        for field in (
+            "CONFIGURED_SPEED_MTS=5200",
+            "SPEED_MTS=6400",
+            "DATA_WIDTH=64",
+            f"BANK_LOCATOR=P{socket}_Node0_Channel{ch}_Dimm{dimm}",
+        )
+    )
+    layout = _xeon_memory_layout(properties, labels, sockets)
+    expected = None if estimated is None else (sockets * channels, 5200, estimated)
+    assert layout == expected
+    assert _xeon_memory_layout(properties.replace("5200", "4800", 1), labels, sockets) is None
+    assert (
+        _xeon_memory_layout(
+            properties.replace("CONFIGURED_SPEED_MTS", "SPEED_MTS"), labels, sockets
+        )
+        is None
+    )
+    if estimated:
+        # Partial rates require symmetric population and one complete socket.
+        assert _xeon_memory_layout(properties, labels[:-1], sockets) is None
+        assert _xeon_memory_layout(properties.replace("P0_", "P1_", 1), labels, sockets) is None
 
 
 def test_blackwell_cluster_retains_mx_only_requests() -> None:
@@ -271,6 +354,31 @@ def test_external_runner_output_parsers() -> None:
     lat_parsed = parse_perftest_stdout(sample_ib_lat)
     assert lat_parsed["lat_p50_us"] == 1.85
     assert lat_parsed["lat_p99_us"] == 2.44
+
+
+def test_auto_mounts_skip_unreadable_directories_and_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    blocked = tmp_path / "blocked"
+    regular = tmp_path / "file"
+    regular.touch()
+    parts = [
+        SimpleNamespace(mountpoint=str(p), fstype="ext4", device="test") for p in (blocked, regular)
+    ]
+    original = Path.stat
+    visited = []
+
+    def stat_path(path: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+        if path == blocked:
+            visited.append(path)
+            raise PermissionError(path)
+        return original(path, follow_symlinks=follow_symlinks)
+
+    monkeypatch.setattr(Path, "stat", stat_path)
+    monkeypatch.setattr("psutil.disk_partitions", lambda all: parts)
+    mounts = discover_mounts()
+    assert visited == [blocked]
+    assert not {str(blocked), str(regular)}.intersection(m.mountpoint for m in mounts)
 
 
 def test_filesystem_budget_and_cleanup_per_mount(tmp_path: Path) -> None:

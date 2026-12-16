@@ -9,8 +9,11 @@ import socket
 import tempfile
 import time
 from contextlib import nullcontext
-from functools import partial
+from dataclasses import dataclass, field
+from itertools import pairwise
 from pathlib import Path
+from statistics import median
+from types import MethodType
 from typing import Any, Literal
 
 import torch
@@ -25,6 +28,7 @@ from bench.core.models import (
     L0ProbeResult,
     L1MicroResult,
     TimingSummary,
+    TrainingPhases,
     TrainingStep,
     TrainRow,
     estimate_dp_communication,
@@ -38,6 +42,7 @@ from bench.llmbench.synthetic_qwen import (
     build_synthetic_causal_lm,
     generate_zipfian_tokens,
 )
+from bench.opbench.suite import make_adamw
 
 type _StepBaselines = dict[TrainingStep, float]
 
@@ -85,6 +90,21 @@ def _apply_optional_fp8_training(model: nn.Module, dtype: str) -> bool:
         return True
     except (ImportError, RuntimeError, TypeError, ValueError, AttributeError):
         return False
+
+
+def _compile_fp8_linears(model: nn.Module) -> None:
+    """Share a dynamic token dimension across batch and sequence changes."""
+    from torchao.float8.float8_linear import Float8Linear
+
+    compiled = torch.compile(Float8Linear.forward, dynamic=True)
+
+    def forward(layer: Any, x: torch.Tensor) -> torch.Tensor:
+        flat = x.reshape(-1, x.shape[-1])
+        return compiled(layer, flat).reshape(*x.shape[:-1], layer.out_features)
+
+    for layer in model.modules():
+        if isinstance(layer, Float8Linear):
+            layer.forward = MethodType(forward, layer)
 
 
 def _checkpointing(model: nn.Module) -> bool:
@@ -180,17 +200,53 @@ def _build_train_row(
     )
 
 
-def _execute_single_train_step(
-    exec_model: Any,
-    optimizer: torch.optim.Optimizer,
-    tokens: torch.Tensor,
-    grad_accum_steps: int,
-) -> None:
-    optimizer.zero_grad(set_to_none=True)
-    for _ in range(grad_accum_steps):
-        loss = exec_model(input_ids=tokens, labels=tokens, use_cache=False).loss / grad_accum_steps
-        loss.backward()
-    optimizer.step()
+@dataclass
+class _TrainStep:
+    model: Any
+    optimizer: torch.optim.Optimizer
+    tokens: torch.Tensor
+    accumulation: int
+    mode: Literal["single_gpu", "ddp", "fsdp2"] = "single_gpu"
+    stamps: list[list[Any]] = field(default_factory=list)
+
+    def _stamp(self) -> Any:
+        if self.tokens.is_cuda:
+            event = torch.cuda.Event(enable_timing=True)
+            event.record()
+            return event
+        return time.perf_counter_ns()
+
+    def __call__(self) -> None:
+        marks = [self._stamp()]
+        self.optimizer.zero_grad(set_to_none=True)
+        for micro in range(self.accumulation):
+            last = micro + 1 == self.accumulation
+            if self.mode == "fsdp2":
+                self.model.set_requires_gradient_sync(last)
+            with self.model.no_sync() if self.mode == "ddp" and not last else nullcontext():
+                loss = (
+                    self.model(input_ids=self.tokens, labels=self.tokens, use_cache=False).loss
+                    / self.accumulation
+                )
+                marks.append(self._stamp())
+                loss.backward()
+                marks.append(self._stamp())
+        self.optimizer.step()
+        marks.append(self._stamp())
+        self.stamps.append(marks)
+
+    def phases(self, iters: int) -> TrainingPhases:
+        # Read only after the outer timer synchronizes. Discard warmups and
+        # sum each phase within an optimizer step before taking its median.
+        samples = []
+        for marks in self.stamps[-iters:]:
+            intervals = [
+                float(a.elapsed_time(b)) if self.tokens.is_cuda else (b - a) / 1e6
+                for a, b in pairwise(marks)
+            ]
+            samples.append((sum(intervals[:-1:2]), sum(intervals[1::2]), intervals[-1]))
+        fwd, bwd, opt = (median(values) for values in zip(*samples, strict=True))
+        return TrainingPhases(forward_ms=fwd, backward_ms=bwd, optimizer_ms=opt)
 
 
 def _run_single_device_training_for_dtype(
@@ -202,7 +258,7 @@ def _run_single_device_training_for_dtype(
     device: torch.device,
     l0: L0ProbeResult,
     l1: L1MicroResult | None,
-) -> tuple[list[TrainRow], _StepBaselines, list[Anomaly]]:
+) -> tuple[list[TrainRow], list[Anomaly]]:
     anomalies: list[Anomaly] = []
 
     if device.type == "cuda" and torch.cuda.is_available():
@@ -233,7 +289,7 @@ def _run_single_device_training_for_dtype(
                     remediation="Free device memory, use a larger GPU or benchmark sharded training.",
                 )
             )
-            return [], {}, anomalies
+            return [], anomalies
 
     model, liger_enabled = build_synthetic_causal_lm(
         cfg,
@@ -247,7 +303,6 @@ def _run_single_device_training_for_dtype(
             torch.cuda.empty_cache()
         return (
             [],
-            {},
             [
                 Anomaly(
                     code="L4_TRAIN_DTYPE_UNAVAILABLE",
@@ -285,11 +340,10 @@ def _run_single_device_training_for_dtype(
             exec_model = model
             compiled = False
 
-    optimizer = torch.optim.AdamW(
-        model.parameters(),
-        lr=1e-4,
-        fused=(device.type == "cuda"),
-    )
+    fp8_linear_compiled = dtype == "fp8_e4m3" and cfg.workload.compile_fp8_linear and not compiled
+    if fp8_linear_compiled:
+        _compile_fp8_linears(model)
+    optimizer = make_adamw(cfg, model.parameters())
     train_stats = cfg.workload.stats.model_copy(update={"flush_llc_cache": False})
 
     def measure(pt: TrainPointSpec, extra: bool) -> TrainRow | None:
@@ -300,9 +354,7 @@ def _run_single_device_training_for_dtype(
             seed=cfg.workload.seed + pt.micro_batch_size * 31 + pt.seq_len,
             device=device,
         )
-        step_fn = partial(
-            _execute_single_train_step, exec_model, optimizer, tokens, pt.grad_accum_steps
-        )
+        step_fn = _TrainStep(exec_model, optimizer, tokens, pt.grad_accum_steps)
 
         def time_step() -> TimingSummary:
             return benchmark_callable(step_fn, stats=train_stats, device=device)
@@ -350,6 +402,9 @@ def _run_single_device_training_for_dtype(
             compiled=compiled,
         )
         row.checkpointed = _checkpointing(model)
+        row.phases = step_fn.phases(timing.iters)
+        row.fp8_linear_compiled = fp8_linear_compiled
+        row.adamw_impl = cfg.workload.adamw_impl
 
         return row
 
@@ -365,9 +420,14 @@ def _run_single_device_training_for_dtype(
     optimizer.zero_grad(set_to_none=True)
     if device.type == "cuda":
         torch.cuda.empty_cache()
+    return rows, anomalies
+
+
+def _step_baselines(rows: list[TrainRow]) -> _StepBaselines:
+    """Match distributed steps to unambiguous fixed single-device measurements."""
     fixed = (r for r in rows if not r.adaptive and not r.compiled and not r.checkpointed)
     unique = unique_by(fixed, lambda r: training_step(r.dtype, r))
-    return rows, {key: row.timing.p50_ms for key, row in unique.items()}, anomalies
+    return {key: row.timing.p50_ms for key, row in unique.items()}
 
 
 def _wrap_fsdp2(model: nn.Module, world_size: int) -> nn.Module:
@@ -382,32 +442,6 @@ def _wrap_fsdp2(model: nn.Module, world_size: int) -> nn.Module:
             fully_shard(layer, mesh=mesh)
     fully_shard(model, mesh=mesh)
     return model
-
-
-def _execute_dp_step(
-    dp_model: Any,
-    optimizer: torch.optim.Optimizer,
-    tokens: torch.Tensor,
-    mode: Literal["ddp", "fsdp2"],
-    grad_accum_steps: int,
-) -> None:
-    optimizer.zero_grad(set_to_none=True)
-    for micro_idx in range(grad_accum_steps):
-        is_last = micro_idx == (grad_accum_steps - 1)
-        if mode == "ddp":
-            sync_ctx = nullcontext() if is_last else dp_model.no_sync()
-            with sync_ctx:
-                (
-                    dp_model(input_ids=tokens, labels=tokens, use_cache=False).loss
-                    / grad_accum_steps
-                ).backward()
-        else:
-            if hasattr(dp_model, "set_requires_gradient_sync"):
-                dp_model.set_requires_gradient_sync(is_last)
-            (
-                dp_model(input_ids=tokens, labels=tokens, use_cache=False).loss / grad_accum_steps
-            ).backward()
-    optimizer.step()
 
 
 def _dp_worker_entry(
@@ -425,18 +459,18 @@ def _dp_worker_entry(
     os.environ.update(cfg.execution.inject_comm_env)
     os.environ["MASTER_ADDR"] = "127.0.0.1"
     os.environ["MASTER_PORT"] = str(master_port)
-    dist.init_process_group(backend=backend, rank=rank, world_size=world_size)
+    use_cuda = backend == "nccl"
+    device = torch.device(f"cuda:{rank}" if use_cuda else "cpu")
+    if use_cuda:
+        torch.cuda.set_device(device)
+    else:
+        torch.set_num_threads(1)
+    dist.init_process_group(
+        backend=backend, rank=rank, world_size=world_size, device_id=device if use_cuda else None
+    )
 
     try:
         model_spec = ModelSpec.model_validate(spec_dump)
-        use_cuda = backend == "nccl" and torch.cuda.is_available()
-        if use_cuda:
-            torch.cuda.set_device(rank)
-            device = torch.device(f"cuda:{rank}")
-        else:
-            torch.set_num_threads(1)
-            device = torch.device("cpu")
-
         torch_dt = _resolve_train_torch_dtype(dtype, device)
         train_stats = cfg.workload.stats.model_copy(update={"flush_llc_cache": False})
         worker_records: list[dict[str, Any]] = []
@@ -462,6 +496,8 @@ def _dp_worker_entry(
             assert base_model is not None
             base_model.train()
 
+            if dtype == "fp8_e4m3" and cfg.workload.compile_fp8_linear and mode == "ddp":
+                _compile_fp8_linears(base_model)
             dp_model: Any
             if mode == "ddp":
                 ddp_kwargs: dict[str, Any] = {"bucket_cap_mb": DDP_BUCKET_BYTES // 1024**2}
@@ -471,11 +507,7 @@ def _dp_worker_entry(
             else:
                 dp_model = _wrap_fsdp2(base_model, world_size=world_size)
 
-            optimizer = torch.optim.AdamW(
-                dp_model.parameters(),
-                lr=1e-4,
-                fused=use_cuda,
-            )
+            optimizer = make_adamw(cfg, dp_model.parameters())
 
             for pt in cfg.stages.l4_llm.train_points:
                 tokens = generate_zipfian_tokens(
@@ -485,9 +517,7 @@ def _dp_worker_entry(
                     seed=cfg.workload.seed + rank * 997 + pt.seq_len,
                     device=device,
                 )
-                step_fn = partial(
-                    _execute_dp_step, dp_model, optimizer, tokens, mode, pt.grad_accum_steps
-                )
+                step_fn = _TrainStep(dp_model, optimizer, tokens, pt.grad_accum_steps, mode)
 
                 dist.barrier()
                 for _ in range(train_stats.warmup_iters):
@@ -528,11 +558,12 @@ def _dp_worker_entry(
                             "pt": pt.model_dump(),
                             "timing": summary.model_dump(),
                             "liger_enabled": liger_enabled,
+                            "phases": step_fn.phases(summary.iters).model_dump(),
                         }
                     )
 
             optimizer.zero_grad(set_to_none=True)
-            # The partial owns the previous model and optimizer across mode changes.
+            # The step owns the previous model and optimizer across mode changes.
             del step_fn, optimizer, dp_model, base_model
             if use_cuda:
                 gc.collect()
@@ -542,6 +573,18 @@ def _dp_worker_entry(
             Path(result_file).write_text(json.dumps(worker_records), encoding="utf-8")
     finally:
         dist.destroy_process_group()
+
+
+def _dp_reference_config(cfg: BenchmarkConfig) -> BenchmarkConfig:
+    """Measure only fixed single-device steps when the caller requested DP alone."""
+    return cfg.model_copy(
+        update={
+            "workload": cfg.workload.model_copy(update={"use_torch_compile": False}),
+            "stages": cfg.stages.model_copy(
+                update={"l4_llm": cfg.stages.l4_llm.model_copy(update={"adaptive_batch": False})}
+            ),
+        }
+    )
 
 
 def run_distributed_dp_benchmark(
@@ -569,18 +612,8 @@ def run_distributed_dp_benchmark(
 
     baselines = single_gpu_baselines
     if baselines is None:
-        cfg_1 = cfg.model_copy(
-            update={
-                "workload": cfg.workload.model_copy(update={"use_torch_compile": False}),
-                "stages": cfg.stages.model_copy(
-                    update={
-                        "l4_llm": cfg.stages.l4_llm.model_copy(update={"adaptive_batch": False})
-                    }
-                ),
-            }
-        )
-        _, baselines, _ = _run_single_device_training_for_dtype(
-            cfg=cfg_1,
+        reference_rows, _ = _run_single_device_training_for_dtype(
+            cfg=_dp_reference_config(cfg),
             model_spec=model_spec,
             dtype=dtype,
             torch_dt=torch_dt,
@@ -588,6 +621,7 @@ def run_distributed_dp_benchmark(
             l0=l0,
             l1=l1,
         )
+        baselines = _step_baselines(reference_rows)
 
     port = _find_free_port()
     with tempfile.NamedTemporaryFile(prefix="bench_dp_", suffix=".json", delete=False) as tmp:
@@ -618,22 +652,28 @@ def run_distributed_dp_benchmark(
         pt = TrainPointSpec.model_validate(rec["pt"])
         timing = TimingSummary.model_validate(rec["timing"])
         mode: Literal["ddp", "fsdp2"] = rec["mode"]
-        dp_rows.append(
-            _build_train_row(
-                model_spec=model_spec,
-                dtype=dtype,
-                parallel_mode=mode,
-                world_size=world_size,
-                pt=pt,
-                timing=timing,
-                device=ref_device,
-                l0=l0,
-                l1=l1,
-                liger_enabled=bool(rec["liger_enabled"]),
-                compiled=False,
-                single_gpu_step_ms=baselines.get(training_step(dtype, pt)),
-            )
+        row = _build_train_row(
+            model_spec=model_spec,
+            dtype=dtype,
+            parallel_mode=mode,
+            world_size=world_size,
+            pt=pt,
+            timing=timing,
+            device=ref_device,
+            l0=l0,
+            l1=l1,
+            liger_enabled=bool(rec["liger_enabled"]),
+            compiled=False,
+            single_gpu_step_ms=None
+            if mode == "fsdp2" and dtype == "fp8_e4m3" and cfg.workload.compile_fp8_linear
+            else baselines.get(training_step(dtype, pt)),
         )
+        row.fp8_linear_compiled = (
+            mode == "ddp" and dtype == "fp8_e4m3" and cfg.workload.compile_fp8_linear
+        )
+        row.phases = TrainingPhases.model_validate(rec["phases"])
+        row.adamw_impl = cfg.workload.adamw_impl
+        dp_rows.append(row)
     return dp_rows
 
 
@@ -673,36 +713,47 @@ def run_l4_training(
     )
     visible_gpus = min(len(l0.gpus), torch.cuda.device_count()) if use_gpu else 0
 
-    for dt_name, torch_dt in train_dtypes:
-        baselines: _StepBaselines | None = None
-        if "single_gpu" in cfg.stages.l4_llm.dp_modes or visible_gpus < 2:
-            rows_1, baselines, anoms = _run_single_device_training_for_dtype(
-                cfg=cfg,
-                model_spec=model_spec,
-                dtype=dt_name,
-                torch_dt=torch_dt,
-                device=device,
-                l0=l0,
-                l1=l1,
-            )
-            all_rows.extend(rows_1)
-            all_anomalies.extend(anoms)
-            if use_gpu:
-                gc.collect()
-                torch.cuda.empty_cache()
+    sizes = [visible_gpus]
+    if cfg.stages.l4_llm.sweep_dp_sizes:
+        sizes = [2**i for i in range(1, visible_gpus.bit_length()) if 2**i < visible_gpus] + sizes
 
-        if dp_modes_requested and visible_gpus >= 2 and not dist.is_initialized():
-            dp_rows = run_distributed_dp_benchmark(
-                cfg,
-                model_spec,
-                l0,
-                l1,
-                world_size=visible_gpus,
-                backend="nccl",
-                modes=dp_modes_requested,
-                dtype=dt_name,
-                single_gpu_baselines=baselines,
-            )
-            all_rows.extend(dp_rows)
+    report_single = "single_gpu" in cfg.stages.l4_llm.dp_modes or visible_gpus < 2
+    run_dp = bool(dp_modes_requested) and visible_gpus >= 2 and not dist.is_initialized()
+    if not report_single and not run_dp:
+        return [], []
+
+    single_cfg = cfg if report_single else _dp_reference_config(cfg)
+    for dt_name, torch_dt in train_dtypes:
+        reference_rows, anoms = _run_single_device_training_for_dtype(
+            cfg=single_cfg,
+            model_spec=model_spec,
+            dtype=dt_name,
+            torch_dt=torch_dt,
+            device=device,
+            l0=l0,
+            l1=l1,
+        )
+        if report_single:
+            all_rows.extend(reference_rows)
+            all_anomalies.extend(anoms)
+        if use_gpu:
+            gc.collect()
+            torch.cuda.empty_cache()
+
+        if run_dp:
+            baselines = _step_baselines(reference_rows)
+            for size in sizes:
+                dp_rows = run_distributed_dp_benchmark(
+                    cfg,
+                    model_spec,
+                    l0,
+                    l1,
+                    world_size=size,
+                    backend="nccl",
+                    modes=dp_modes_requested,
+                    dtype=dt_name,
+                    single_gpu_baselines=baselines,
+                )
+                all_rows.extend(dp_rows)
 
     return all_rows, all_anomalies
