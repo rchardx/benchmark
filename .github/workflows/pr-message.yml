@@ -9,6 +9,7 @@ permissions:
 
 jobs:
   pr-message:
+    if: github.event.pull_request.user.login != 'dependabot[bot]'
     name: pr-message
     runs-on: ubuntu-latest
     steps:
