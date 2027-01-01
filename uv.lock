@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = ">=3.12, <3.15"
 resolution-markers = [
     "extra != 'extra-5-bench-cpu' and extra != 'extra-5-bench-cuda' and extra == 'extra-5-bench-rocm'",
@@ -137,8 +137,8 @@ dependencies = [
 cpu = [
     { name = "ninja" },
     { name = "setuptools" },
-    { name = "torch", version = "2.15.0", source = { registry = "https://download.pytorch.org/whl/cpu" }, marker = "(sys_platform == 'darwin' and extra == 'extra-5-bench-cpu') or (extra == 'extra-5-bench-cpu' and extra == 'extra-5-bench-cuda') or (extra == 'extra-5-bench-cpu' and extra == 'extra-5-bench-rocm') or (extra == 'extra-5-bench-cuda' and extra == 'extra-5-bench-rocm')" },
-    { name = "torch", version = "2.15.0+cpu", source = { registry = "https://download.pytorch.org/whl/cpu" }, marker = "(sys_platform != 'darwin' and extra == 'extra-5-bench-cpu') or (extra == 'extra-5-bench-cpu' and extra == 'extra-5-bench-cuda') or (extra == 'extra-5-bench-cpu' and extra == 'extra-5-bench-rocm') or (extra == 'extra-5-bench-cuda' and extra == 'extra-5-bench-rocm')" },
+    { name = "torch", version = "2.15.0", source = { registry = "https://download.pytorch.org/whl/cpu" }, marker = "sys_platform == 'darwin' and extra == 'extra-5-bench-cpu' or extra == 'extra-5-bench-cpu' and (extra == 'extra-5-bench-cuda' or extra == 'extra-5-bench-rocm') or extra == 'extra-5-bench-cuda' and extra == 'extra-5-bench-rocm'" },
+    { name = "torch", version = "2.15.0+cpu", source = { registry = "https://download.pytorch.org/whl/cpu" }, marker = "sys_platform != 'darwin' and extra == 'extra-5-bench-cpu' or extra == 'extra-5-bench-cpu' and (extra == 'extra-5-bench-cuda' or extra == 'extra-5-bench-rocm') or extra == 'extra-5-bench-cuda' and extra == 'extra-5-bench-rocm'" },
 ]
 cuda = [
     { name = "cuda-core", marker = "sys_platform == 'linux'" },
@@ -177,7 +177,7 @@ requires-dist = [
     { name = "ninja", marker = "extra == 'rocm'", specifier = ">=1.11" },
     { name = "numpy", specifier = ">=2.0" },
     { name = "nvidia-ml-py", marker = "sys_platform == 'linux' and extra == 'cuda'", specifier = ">=12.560" },
-    { name = "plotly", specifier = ">=6.0" },
+    { name = "plotly", specifier = ">=7.3.0" },
     { name = "psutil", specifier = ">=6.0" },
     { name = "py-cpuinfo", specifier = ">=9.0" },
     { name = "pyarrow", specifier = ">=17.0" },
@@ -439,12 +439,12 @@ name = "httpx2"
 version = "2.18.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "anyio", marker = "sys_platform != 'emscripten' or (extra == 'extra-5-bench-cpu' and extra == 'extra-5-bench-cuda') or (extra == 'extra-5-bench-cpu' and extra == 'extra-5-bench-rocm') or (extra == 'extra-5-bench-cuda' and extra == 'extra-5-bench-rocm')" },
-    { name = "httpcore2", marker = "sys_platform != 'emscripten' or (extra == 'extra-5-bench-cpu' and extra == 'extra-5-bench-cuda') or (extra == 'extra-5-bench-cpu' and extra == 'extra-5-bench-rocm') or (extra == 'extra-5-bench-cuda' and extra == 'extra-5-bench-rocm')" },
-    { name = "httpx2-jsfetch", marker = "sys_platform == 'emscripten' or (extra == 'extra-5-bench-cpu' and extra == 'extra-5-bench-cuda') or (extra == 'extra-5-bench-cpu' and extra == 'extra-5-bench-rocm') or (extra == 'extra-5-bench-cuda' and extra == 'extra-5-bench-rocm')" },
+    { name = "anyio", marker = "sys_platform != 'emscripten'" },
+    { name = "httpcore2", marker = "sys_platform != 'emscripten'" },
+    { name = "httpx2-jsfetch", marker = "sys_platform == 'emscripten'" },
     { name = "idna" },
-    { name = "truststore", marker = "sys_platform != 'emscripten' or (extra == 'extra-5-bench-cpu' and extra == 'extra-5-bench-cuda') or (extra == 'extra-5-bench-cpu' and extra == 'extra-5-bench-rocm') or (extra == 'extra-5-bench-cuda' and extra == 'extra-5-bench-rocm')" },
-    { name = "typing-extensions", marker = "python_full_version < '3.13' or (extra == 'extra-5-bench-cpu' and extra == 'extra-5-bench-cuda') or (extra == 'extra-5-bench-cpu' and extra == 'extra-5-bench-rocm') or (extra == 'extra-5-bench-cuda' and extra == 'extra-5-bench-rocm')" },
+    { name = "truststore", marker = "sys_platform != 'emscripten'" },
+    { name = "typing-extensions", marker = "python_full_version < '3.13'" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/07/34/15ac43ec1628a2528169ae86189ebdfa59bf7987e75fe3060a858f3c0902/httpx2-2.18.1.tar.gz", hash = "sha256:f88c9d269efd0b6ee4a8e646a58d2729e91deca8573c99b735de5c9623cb58d6", size = 106142, upload-time = "2026-12-07T12:51:56.39Z" }
 wheels = [
@@ -468,7 +468,7 @@ dependencies = [
     { name = "click" },
     { name = "filelock" },
     { name = "fsspec" },
-    { name = "hf-xet", marker = "platform_machine == 'AMD64' or platform_machine == 'ARM64' or platform_machine == 'aarch64' or platform_machine == 'amd64' or platform_machine == 'arm64' or platform_machine == 'x86_64' or (extra == 'extra-5-bench-cpu' and extra == 'extra-5-bench-cuda') or (extra == 'extra-5-bench-cpu' and extra == 'extra-5-bench-rocm') or (extra == 'extra-5-bench-cuda' and extra == 'extra-5-bench-rocm')" },
+    { name = "hf-xet", marker = "platform_machine == 'AMD64' or platform_machine == 'ARM64' or platform_machine == 'aarch64' or platform_machine == 'amd64' or platform_machine == 'arm64' or platform_machine == 'x86_64'" },
     { name = "httpx2" },
     { name = "packaging" },
     { name = "pyyaml" },
@@ -772,7 +772,7 @@ version = "2.4.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "ast-serialize" },
-    { name = "librt", marker = "platform_python_implementation != 'PyPy' or (extra == 'extra-5-bench-cpu' and extra == 'extra-5-bench-cuda') or (extra == 'extra-5-bench-cpu' and extra == 'extra-5-bench-rocm') or (extra == 'extra-5-bench-cuda' and extra == 'extra-5-bench-rocm')" },
+    { name = "librt", marker = "platform_python_implementation != 'PyPy'" },
     { name = "mypy-extensions" },
     { name = "pathspec" },
     { name = "typing-extensions" },
@@ -1101,15 +1101,15 @@ wheels = [
 
 [[package]]
 name = "plotly"
-version = "7.2.0"
+version = "7.3.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "narwhals" },
     { name = "packaging" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/40/23/ed969530891a2fd44991f9d4c733ff349d87903b11d75366f1dee607f3ef/plotly-7.2.0.tar.gz", hash = "sha256:0c8299da0556ba9bf18d157f23982d189b627492a6c3cafba9d010b1b6ccb746", size = 6699266, upload-time = "2026-11-24T21:33:02.618Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/72/66/540ab3c6129c5a345a6259b31057488f215cecfccae35c4ce8f94c6436ba/plotly-7.3.0.tar.gz", hash = "sha256:5e7383be226e870a05d0fded519221073d4c28576fe798cf9b8dd209150924d6", size = 6660170, upload-time = "2026-12-23T20:30:41.767Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/f8/43/86c04582164c54476d4dae5c053af82ba70b975f5babbf183ae6e51159b9/plotly-7.2.0-py3-none-any.whl", hash = "sha256:51ed86a5e71b0abfe4df9679a1da0564f9e7e93d5dc7cb35d433256b2cfce854", size = 9702562, upload-time = "2026-11-24T21:33:00.154Z" },
+    { url = "https://files.pythonhosted.org/packages/e1/b3/1bb7b65d04080486c19069a2011dbb0efac4e6e427bb3b8d3f26e2d36626/plotly-7.3.0-py3-none-any.whl", hash = "sha256:b8f1723ead232c788fd26f1d49d2635d99f0040fc3b4a2544c4d90c490af6e95", size = 9670549, upload-time = "2026-12-23T20:30:38.649Z" },
 ]
 
 [[package]]
@@ -1302,7 +1302,7 @@ name = "pytest"
 version = "9.2.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "colorama", marker = "sys_platform == 'win32' or (extra == 'extra-5-bench-cpu' and extra == 'extra-5-bench-cuda') or (extra == 'extra-5-bench-cpu' and extra == 'extra-5-bench-rocm') or (extra == 'extra-5-bench-cuda' and extra == 'extra-5-bench-rocm')" },
+    { name = "colorama", marker = "sys_platform == 'win32'" },
     { name = "iniconfig" },
     { name = "packaging" },
     { name = "pluggy" },
@@ -1742,7 +1742,7 @@ name = "tqdm"
 version = "4.70.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "colorama", marker = "sys_platform == 'win32' or (extra == 'extra-5-bench-cpu' and extra == 'extra-5-bench-cuda') or (extra == 'extra-5-bench-cpu' and extra == 'extra-5-bench-rocm') or (extra == 'extra-5-bench-cuda' and extra == 'extra-5-bench-rocm')" },
+    { name = "colorama", marker = "sys_platform == 'win32'" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/0d/ea/b2a5bd54b28a324dae8211928b2d730b6547500342c7e6c6dea08bd0a485/tqdm-4.70.1.tar.gz", hash = "sha256:cefd0eca11b2a37a3aee776544d4f4ae913f02688135b5556b8788dfa474afc4", size = 171846, upload-time = "2026-09-11T07:25:16.601Z" }
 wheels = [
@@ -1802,7 +1802,7 @@ version = "0.29.3"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "annotated-doc" },
-    { name = "colorama", marker = "sys_platform == 'win32' or (extra == 'extra-5-bench-cpu' and extra == 'extra-5-bench-cuda') or (extra == 'extra-5-bench-cpu' and extra == 'extra-5-bench-rocm') or (extra == 'extra-5-bench-cuda' and extra == 'extra-5-bench-rocm')" },
+    { name = "colorama", marker = "sys_platform == 'win32'" },
     { name = "pydantic" },
     { name = "rich" },
     { name = "shellingham" },
