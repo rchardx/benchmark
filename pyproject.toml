@@ -52,8 +52,8 @@ rocm = [
 dev = [
   "pytest>=8.3",
   "pytest-cov>=5.0",
-  "ruff>=0.8",
-  "mypy>=1.13",
+  "ruff>=0.17.8",
+  "mypy>=2.5.0",
 ]
 
 [project.scripts]
